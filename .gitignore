@@ -134,7 +134,6 @@ dmypy.json
 # API keys and sensitive configuration
 config.ini
 secrets.json
-.env
 
 # IDE and editor files
 .vscode/
