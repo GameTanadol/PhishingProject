@@ -1,0 +1,7 @@
+requests
+tldextract
+idna
+python-whois
+python-dotenv
+beautifulsoup4
+dnspython

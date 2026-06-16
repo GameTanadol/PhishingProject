@@ -1,0 +1,354 @@
+# 🛡️ ระบบตรวจจับเว็บไซต์ฟิชชิ่ง (Phishing Detection System)
+
+ระบบตรวจจับโดเมนปลอม/โดเมนแอบอ้างแบรนด์ (typosquatting, brand impersonation) โดยรับโดเมนจริงของแบรนด์ 1 ตัว แล้วค้นหาโดเมนที่น่าสงสัยโดยอัตโนมัติ จากนั้นตรวจสอบแต่ละโดเมนด้วยหลายแหล่งข้อมูลพร้อมกัน (threat-intel reputation, heuristics, การวิเคราะห์เว็บขั้นสูง, ML) แล้วให้คะแนนความเสี่ยงออกมาเป็นรายงาน JSON
+
+## สถาปัตยกรรม (Pipeline)
+
+```
+URL/Domain ของแบรนด์
+        │
+        ▼
+1. Discovery — สร้างรายชื่อโดเมนที่น่าสงสัย
+   - typo variations / AI variations / keyboard-adjacent typo
+   - Certificate Transparency log
+   - urlscan.io search
+   - กรองด้วย DNS resolve จริงเท่านั้น (ตัดโดเมนไม่มีตัวตนทิ้ง)
+   - dedupe ตาม domain (กันโดเมนเดียวขึ้นซ้ำหลายรอบ)
+        │
+        ▼
+2. ต่อโดเมน: เช็ค Liveness ก่อน (DNS resolve + HTTP reachable)
+   - เข้าไม่ได้ (timeout / connection refused / SSL fail / 4xx-5xx) → ข้ามทิ้งทันที
+   - ไม่เสียเวลาตรวจ provider/analysis กับโดเมนที่ตายไปแล้ว
+        │
+        ▼
+3. Reputation providers (10 แหล่ง พร้อมกัน)
+        │
+        ▼
+4. Heuristics — keyword น่าสงสัย, form, hotlink โลโก้จริง, free hosting,
+   ตัดทิ้งถ้าเป็น domain-parking/for-sale page
+        │
+        ▼
+5. Advanced analysis — SSL, redirect chain, JS obfuscation, form analysis,
+   URL entropy, DNS analysis, visual similarity (เทียบกับเว็บจริง)
+        │
+        ▼
+6. Network/registration signals (ของจริง ไม่ใช่ mock)
+   - Geolocation + proxy/anonymizer flag (ip-api.com)
+   - อายุโดเมน (WHOIS, fallback เป็น RDAP สำหรับ TLD ที่ WHOIS ใช้ไม่ได้ เช่น .co.th)
+        │
+        ▼
+7. ML scoring (feature-based)
+        │
+        ▼
+8. รวมคะแนน (compute_score_v3) → label: Phishing / Suspicious / Benign
+        │
+        ▼
+9. บันทึกผลลง data/results_<brand>_<timestamp>.json
+```
+
+## ✨ คุณสมบัติหลัก
+
+### 🔍 การค้นหาโดเมนที่น่าสงสัย (`src/discovery.py`)
+- Typo variations (substitution, keyboard-adjacent, cultural/language variation)
+- Certificate Transparency log search
+- urlscan.io domain search
+- กรองเฉพาะโดเมนที่ resolve DNS ได้จริง พร้อม dedupe กันโดเมนซ้ำ
+
+### 🛡️ การตรวจสอบจาก Security/Reputation Providers (`src/providers/`)
+| Provider | ต้องมี API key | หมายเหตุ |
+|---|---|---|
+| VirusTotal | ✅ | ฐานข้อมูล malware/phishing ใหญ่ |
+| Google Safe Browsing | ✅ | Google official |
+| OTX (AlienVault) | ✅ | community threat intel |
+| URLScan | ✅ (optional) | submit + ค้นหา observed domain |
+| OpenPhish | ❌ ฟรี | phishing feed |
+| URLhaus | ❌ ฟรี | malware URL database (abuse.ch) |
+| PhishStats | ❌ ฟรี | phishing scoring database |
+| SCUMWARE | ❌ ฟรี | malware site database |
+| **PhishTank** | optional | community-verified phishing DB. ไม่มี key ก็ใช้ได้ (rate limit ต่ำกว่า) — **การลงทะเบียนคีย์ใหม่ปิดอยู่ชั่วคราว (Cisco Talos revamp ระบบ)** |
+| **IPQualityScore** | ✅ | Malicious URL Scanner API — วิเคราะห์ลึก (phishing/malware/risk score) ฟรี 5,000 query/เดือน |
+| **ThreatFox** (abuse.ch) | optional | IOC database (malware/phishing C2). ไม่มี key ก็ query ได้ key ใช้เพิ่ม rate limit |
+
+แต่ละ provider คืนผลรูปแบบเดียวกัน:
+```python
+{"name": str, "category": "provider", "hit": bool, "weight": int, "details": dict}
+```
+provider ไม่ throw exception ออกมา — error ถูกจับแล้วเก็บใน `details["error"]` เสมอ เพื่อไม่ให้ provider ตัวเดียวพังกระทบทั้ง pipeline
+
+### 🧠 การวิเคราะห์ขั้นสูง
+- **Heuristic Analysis**: keyword phishing (login/verify/secure/...), form detection, hotlink โลโก้แบรนด์จริง, free hosting detection
+- **Domain Parking Detection**: ตรวจจับหน้า "for sale"/"domain parking" — กันไม่ให้หน้าขายโดเมนที่ดันมี keyword คล้าย phishing ถูกฟ้องผิด
+- **Machine Learning**: feature-based scoring (`src/ml_enhancement.py`)
+- **Visual Similarity**: เทียบความคล้ายหน้าเว็บกับเว็บจริงของแบรนด์
+- **SSL/TLS Analysis**: ตรวจใบรับรอง, การหมดอายุ, hostname mismatch
+- **JavaScript Obfuscation Detection**
+- **Form Analysis**: ฟอร์มน่าสงสัย (ขอ credential มากเกินจำเป็น ฯลฯ)
+- **DNS Analysis**: ความน่าสงสัยของ DNS configuration
+- **Liveness Check**: DNS resolve + HTTP reachable จริง — โดเมนที่ตายแล้ว/parked ไม่ active จะถูกตัดออกจากผลตั้งแต่ต้น ไม่ถูกนำมาคิดคะแนนหรือขึ้น log เลย
+
+### 🌐 Network/Registration Intelligence (ของจริง ไม่ใช่ mock)
+- **Geolocation**: ip-api.com (ฟรี ไม่ต้อง API key, 45 req/min) — ได้ country, city, ISP/hosting provider, ASN, proxy/anonymizer flag จริง
+- **Domain Age**: WHOIS จริงผ่าน `python-whois`, fallback เป็น RDAP (HTTPS) สำหรับ TLD ที่ WHOIS socket ใช้ไม่ได้ (เช่น `.co.th` ที่ THNIC ปฏิเสธ raw WHOIS query)
+- **Dark Web Mentions**: ไม่มีแหล่งข้อมูลฟรีที่น่าเชื่อถือ ปัจจุบันคืนค่าว่างเสมอ (ไม่เดา/ไม่ fabricate ข้อมูล) — ใส่ provider จริงเพิ่มได้ในอนาคตถ้ามี
+
+> หมายเหตุประวัติ: เดิมระบบใช้ `random.choice()`/`random.randint()` สุ่มค่า geolocation/domain age/dark-web mention ทั้งหมด ทำให้เว็บปกติขึ้นว่า "อยู่รัสเซีย ใช้ Tor" ได้ — แก้แล้วเป็นข้อมูลจริงทั้งหมดตามตารางบนนี้
+
+### 📊 ระบบให้คะแนน (`src/scoring.py` — `compute_score_v3`)
+
+หลักการสำคัญ: **นับจำนวนแหล่งข่าวกรองที่ตรงกัน (multi-source confirmation)** เพื่อลด false positive จากแหล่งข้อมูลเดียวที่ไม่แน่นอน
+
+| สัญญาณ | คะแนน |
+|---|---|
+| Reputation hit จาก 2+ แหล่งพร้อมกัน | +35 |
+| Reputation hit จากแหล่งเดียว | +15 |
+| Keyword phishing indicators | +18 |
+| โดเมนอายุ < 90 วัน | +12 |
+| Free hosting | +8 |
+| Hotlink โลโก้แบรนด์จริง | +8 |
+| Visual similarity > 0.8 | +15 |
+| SSL issues | +10 |
+| Redirect chain > 3 | +8 |
+| JavaScript obfuscation | +12 |
+| Suspicious form | +10 |
+| URL entropy > 4.5 | +8 |
+| DNS issues | +6 |
+| Proxy/anonymizer hosting (geolocation จริง) | +10 |
+| Geolocation risk score (scaled) | สูงสุด +8 |
+| Historical/registration risk (WHOIS จริง) | สูงสุด +6 |
+
+**เกณฑ์ label:**
+- 🚨 **Phishing**: คะแนน ≥ 85
+- ⚠️ **Suspicious**: คะแนน 60–84
+- ✅ **Benign**: คะแนน < 60
+
+โดเมนที่เข้าเว็บไม่ได้จริง (liveness fail) จะไม่ถูกคิดคะแนนเลย — ถูกตัดออกจากผลตั้งแต่ก่อนเข้าขั้นตอนนี้
+
+## 🚀 การติดตั้ง
+
+### ข้อกำหนดระบบ
+- Python 3.7 หรือใหม่กว่า
+- pip (Python package manager)
+- เชื่อมต่ออินเทอร์เน็ต (เรียก DNS, HTTP, WHOIS/RDAP, ip-api.com, provider APIs)
+
+### ขั้นตอนการติดตั้ง
+
+1. **Clone repository**
+```bash
+git clone <repository-url>
+cd "Phishing Detection"
+```
+
+2. **ติดตั้ง dependencies**
+```bash
+pip install -r requirements.txt
+```
+
+3. **ตั้งค่า API Keys** สร้างไฟล์ `.env` ในโฟลเดอร์หลัก:
+```env
+VT_API_KEY=your_virustotal_api_key
+SAFE_BROWSING_API_KEY=your_google_safe_browsing_api_key
+OTX_API_KEY=your_otx_api_key
+URLSCAN_API_KEY=your_urlscan_api_key
+PHISHTANK_API_KEY=your_phishtank_key
+IPQS_API_KEY=your_ipqualityscore_key
+THREATFOX_API_KEY=your_threatfox_key
+```
+
+> **หมายเหตุ**: API Keys เป็นตัวเลือกสำหรับแต่ละ provider — ถ้าไม่ใส่ provider ตัวนั้นจะ skip ตัวเอง (คืน `hit=False` พร้อม error message ใน details) ระบบโดยรวมยังทำงานได้ปกติ ไม่ crash
+
+ที่ลงทะเบียนขอ API key ฟรี:
+- VirusTotal: https://www.virustotal.com/gui/join-us
+- Google Safe Browsing: https://developers.google.com/safe-browsing/v4/get-started
+- OTX: https://otx.alienvault.com/
+- URLScan: https://urlscan.io/user/signup
+- IPQualityScore: https://www.ipqualityscore.com/create-account
+- ThreatFox (abuse.ch): https://auth.abuse.ch/
+- PhishTank: ปิดรับลงทะเบียนคีย์ใหม่ชั่วคราว (Cisco Talos กำลัง revamp ระบบ) — ใช้แบบไม่มี key ไปก่อนได้
+
+## 📖 วิธีการใช้งาน
+
+### การรันโปรแกรม
+```bash
+python main.py
+```
+จากนั้นใส่ URL ของแบรนด์ที่ต้องการตรวจสอบ เช่น `https://paypal.com`
+
+### ตัวอย่างผลลัพธ์ (console)
+```
+🚀 เริ่มต้นระบบตรวจจับเว็บไซต์ฟิชชิ่ง
+🔗 กรุณาใส่ URL ของแบรนด์ที่ต้องการตรวจสอบ: https://paypal.com
+🔍 กำลังดึงข้อมูลจากเว็บไซต์หลัก: paypal.com
+✅ ดึงข้อมูลเว็บไซต์หลักเสร็จแล้ว
+🔎 กำลังค้นหาโดเมนที่น่าสงสัยสำหรับ: paypal.com
+📋 พบโดเมนที่น่าสงสัยทั้งหมด 30 โดเมน
+
+  [1/30] ตรวจสอบ: paygpal.com
+    🔍 ตรวจสอบจาก security providers...
+    🔬 กำลังวิเคราะห์ขั้นสูง...
+    🤖 กำลังวิเคราะห์ด้วย Machine Learning...
+    📊 คะแนน: 27 (Benign)
+  [3/30] ตรวจสอบ: ...        ← เลขกระโดดได้ถ้าโดเมนก่อนหน้าเข้าไม่ได้ (ถูกข้ามแบบเงียบ)
+
+📈 สรุปผลการตรวจสอบ:
+   - โดเมนทั้งหมด: 30
+   - ฟิชชิ่ง: 0
+   - น่าสงสัย: 0
+   - ปลอดภัย: 30
+```
+
+## 📁 โครงสร้างโปรเจค
+
+```
+Phishing Detection/
+├── main.py                    # Orchestrator หลัก — รัน pipeline ทั้งหมด
+├── requirements.txt           # Dependencies
+├── .env                       # API Keys (สร้างเอง, ไม่ commit)
+├── data/                      # ผลลัพธ์ที่บันทึก (JSON ต่อรอบการรัน)
+└── src/
+    ├── discovery.py            # ค้นหาโดเมน + geolocation/WHOIS/dark-web analysis
+    ├── scoring.py               # compute_score_v2 (legacy) / compute_score_v3 (ใช้งานจริง)
+    ├── advanced_analysis.py     # SSL/redirect/JS/form/DNS/visual analysis
+    ├── heuristics.py            # keyword/form heuristics
+    ├── ml_enhancement.py        # ML-based scoring
+    ├── normalize.py             # normalize URL/domain
+    ├── subdomains.py            # subdomain analysis
+    ├── providers/                # Reputation providers (1 ไฟล์ต่อแหล่ง)
+    │   ├── vt.py                  (VirusTotal)
+    │   ├── safebrowsing.py        (Google Safe Browsing)
+    │   ├── otx.py                 (AlienVault OTX)
+    │   ├── urlscan.py             (URLScan)
+    │   ├── openphish.py
+    │   ├── urlhaus.py
+    │   ├── phishstats.py
+    │   ├── scumware.py
+    │   ├── phishtank.py
+    │   ├── ipqualityscore.py
+    │   └── threatfox.py
+    └── utils/
+        ├── http.py               # fetch_text / fetch_json / post_json / post_form
+        └── text.py               # text processing utilities
+```
+
+## 🔧 Dependencies (`requirements.txt`)
+- **requests** — HTTP requests
+- **tldextract** — แยก registrable domain จาก subdomain
+- **idna** — แปลง IDN (internationalized domain name)
+- **python-whois** — WHOIS lookup (อย่าใช้แพ็กเกจ `whois` เฉยๆ — คนละตัว ไม่มี `.whois()` method)
+- **python-dotenv** — โหลด `.env`
+- **beautifulsoup4** — parse HTML
+- **dnspython** — DNS resolution (A/MX/TXT records)
+
+## 📊 รูปแบบผลลัพธ์ JSON
+
+บันทึกที่ `data/results_<brand>_<YYYYmmdd_HHMMSS>.json`:
+
+```json
+{
+  "brand": "paypal.com",
+  "normalized_url": "https://paypal.com/",
+  "candidates": [
+    {
+      "domain": "pqypal.com",
+      "score": 46,
+      "label": "Benign",
+      "signals": {
+        "reputation": [],
+        "heuristics": ["form detected", "keyword:payment", "keyword:secure"],
+        "domain_age_days": 7549
+      },
+      "evidence": {
+        "title": "pqypal.com - For Sale",
+        "resolved_ip": "64.176.195.8",
+        "liveness": {
+          "dns_resolves": true,
+          "http_status": 200,
+          "http_reachable": true,
+          "fetch_error": null
+        },
+        "tls": { "issuer": [...], "not_before": "..." },
+        "advanced_analysis": {
+          "url_entropy": 3.6,
+          "ssl_issues": false,
+          "redirect_count": 0,
+          "javascript_obfuscated": false,
+          "suspicious_forms": false,
+          "dns_suspicious": false,
+          "visual_similarity": 0.0,
+          "overall_suspicious_score": 0.17
+        },
+        "ml_analysis": {
+          "ml_score": 0.15,
+          "ml_label": "Low Risk",
+          "feature_count": 57,
+          "high_risk_features": []
+        }
+      }
+    }
+  ],
+  "meta": {
+    "discovery": {
+      "target_domain": "paypal.com",
+      "discovered_at": "...",
+      "typo_variations": [...],
+      "certificate_domains": [...],
+      "urlscan_domains": [...],
+      "dns_analysis": [
+        {
+          "domain": "pqypal.com",
+          "dns_resolution": { "resolves": true, "ip_addresses": [...] },
+          "similarity_analysis": { "similarity_score": 0.8, "risk_level": "LOW" },
+          "historical_analysis": {
+            "age_days": 7549,
+            "registration_patterns": { "registrar": "...", "recent_registration": false },
+            "historical_risk_score": 0,
+            "whois_available": true
+          },
+          "geolocation_analysis": {
+            "geolocation_data": [
+              { "ip": "64.176.195.8", "country": "US", "city": "...",
+                "hosting_provider": "...", "asn": "AS...",
+                "is_proxy": false, "is_hosting": true }
+            ],
+            "geolocation_risk_score": 0
+          }
+        }
+      ]
+    },
+    "summary": {
+      "total_candidates": 30,
+      "phishing": 0,
+      "suspicious": 0,
+      "benign": 30
+    }
+  }
+}
+```
+
+## ⚠️ ข้อควรระวัง
+
+1. **API Rate Limits**: บาง provider มี rate limit (เช่น ip-api.com 45 req/min, IPQS 5,000/เดือนแบบฟรี) — โดเมนจำนวนมากอาจโดน throttle
+2. **False Positives/Negatives**: ระบบลดความเสี่ยงด้วย multi-source confirmation + liveness filter + parking-page detection แล้ว แต่ยังไม่มีตัวเลข accuracy/precision/recall ที่วัดจาก labeled dataset จริง — ควรตรวจผลลัพธ์ที่ label เป็น Suspicious/Phishing ด้วยคนอีกชั้นก่อนตัดสินใจ
+3. **WHOIS ใช้ไม่ได้กับบาง TLD**: เช่น `.co.th` (THNIC ปฏิเสธ raw socket WHOIS) — ระบบ fallback ไป RDAP (HTTPS) อัตโนมัติ
+4. **Legal Compliance**: ใช้เพื่อการป้องกันภัยคุกคามเท่านั้น ปฏิบัติตามกฎหมายที่เกี่ยวข้องกับการสแกนโดเมน/เว็บไซต์ของผู้อื่น
+5. **Network Access**: ต้องเข้าถึงอินเทอร์เน็ตตลอดการรัน (DNS, HTTP, provider API ทั้งหมด)
+
+## 🤝 การมีส่วนร่วม
+
+หากต้องการมีส่วนร่วมในการพัฒนาระบบ:
+1. Fork repository
+2. สร้าง feature branch
+3. ทำตาม pattern เดิมของ provider (`src/providers/*.py`) เมื่อเพิ่ม reputation source ใหม่ — คืนผลรูปแบบ `{"name", "category", "hit", "weight", "details"}` เสมอ ห้าม throw exception ออกจาก function
+4. Commit การเปลี่ยนแปลง
+5. สร้าง Pull Request
+
+## 📄 License
+
+โปรเจคนี้อยู่ภายใต้ MIT License
+
+## 📞 การติดต่อ
+
+หากมีคำถามหรือต้องการความช่วยเหลือ สามารถติดต่อได้ผ่าน GitHub Issues
+
+---
+
+**หมายเหตุ**: ระบบนี้พัฒนาขึ้นเพื่อการป้องกันภัยคุกคามทางไซเบอร์เท่านั้น กรุณาใช้อย่างมีความรับผิดชอบและปฏิบัติตามกฎหมายที่เกี่ยวข้อง
