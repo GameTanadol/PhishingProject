@@ -51,6 +51,9 @@ def compute_score_v3(
     domain_age_days: Optional[int],
     free_hosting: bool,
     hotlink_assets: bool,
+    login_form_found: bool = False,
+    favicon_match: bool = False,
+    redirect_off_host: bool = False,
     visual_similarity: Optional[float] = None,
     ssl_issues: bool = False,
     redirect_chain: int = 0,
@@ -69,6 +72,9 @@ def compute_score_v3(
     - Domain age < 90 days → +12
     - Free hosting → +8
     - Hotlink official assets → +8
+    - Login form found at common paths → +10
+    - Favicon byte-identical to official site → +15
+    - Redirects off to a different host (link cloaking) → +18
     - Visual similarity > 0.8 → +15
     - SSL issues → +10
     - Multiple redirects (>3) → +8
@@ -96,7 +102,13 @@ def compute_score_v3(
         total += 8
     if hotlink_assets:
         total += 8
-    
+    if login_form_found:
+        total += 10
+    if favicon_match:
+        total += 15
+    if redirect_off_host:
+        total += 18
+
     # Advanced visual and technical analysis
     if visual_similarity is not None and visual_similarity > 0.8:
         total += 15

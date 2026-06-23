@@ -4,4 +4,6 @@ idna
 python-whois
 python-dotenv
 beautifulsoup4
+lxml
+mmh3
 dnspython

@@ -25,6 +25,8 @@ from src.advanced_analysis import comprehensive_analysis, calculate_visual_simil
 from src.ml_enhancement import enhanced_phishing_detection
 from src.discovery import discover_domains
 from src.utils.http import fetch_text, fetch_json
+from src.utils.login_scanner import scan_login_paths
+from src.utils.favicon import get_favicon_hash
 from src.utils.text import strip_html, tokenize_words, jaccard_similarity, extract_title, KEYWORD_RE
 from urllib.parse import urlparse
 import socket
@@ -51,6 +53,21 @@ def _brand_label(domain: str) -> str:
         return domain.split(".")[0].lower()
 
 
+def _has_brand_token(domain: str, brand_label: str) -> bool:
+    """True if the brand label appears as an exact substring in the domain.
+
+    urlscan/CT searches can surface domains that merely *reference* the brand
+    (in a page body or redirect) but are unrelated to it (e.g.
+    "fourriversmirco.com" for a lazada search). Those are not clones — keep a
+    urlscan-sourced domain only when the brand name is literally in it.
+    typo/CT-derived candidates are brand-derived by construction, so this
+    filter is applied only to urlscan-sourced domains.
+    """
+    if not brand_label:
+        return False
+    return brand_label in (domain or "").lower()
+
+
 FREE_HOSTING_SUFFIXES = (
     ".vercel.app",
     ".netlify.app",
@@ -75,6 +92,35 @@ def _resolve_ip(domain: str) -> Optional[str]:
             return None
         # Return first IP
         return info[0][4][0]
+    except Exception:
+        return None
+
+
+def _registrable(host: str) -> str:
+    """Registrable domain (e.g. www.foo.co.uk -> foo.co.uk), lowercased."""
+    try:
+        import tldextract
+        ext = tldextract.extract(host or "")
+        return (ext.top_domain_under_public_suffix or host or "").lower()
+    except Exception:
+        return (host or "").lower()
+
+
+def _redirect_final_host(url: str, timeout: float = 6.0) -> Optional[str]:
+    """Follow redirects and return the final hostname (never raises).
+
+    Used to detect link-cloaking: a typo/clone domain that 301/302s out to a
+    different host (URL shortener, random domain) instead of serving content.
+    """
+    import requests
+    try:
+        resp = requests.get(
+            url,
+            timeout=timeout,
+            allow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; PhishScan/1.2)"},
+        )
+        return (urlparse(resp.url).hostname or "").lower() or None
     except Exception:
         return None
 
@@ -485,6 +531,10 @@ def main():
     official_text = official_text or ""
     print("✅ ดึงข้อมูลเว็บไซต์หลักเสร็จแล้ว")
 
+    # Hash the official favicon once. Candidates whose favicon is byte-identical
+    # are flagged as brand clones.
+    official_favicon_hash = get_favicon_hash(official_url, official_text)
+
     # Discover candidate phishing/clone websites
     print(f"🔎 กำลังค้นหาโดเมนที่น่าสงสัยสำหรับ: {official_domain}")
     
@@ -502,7 +552,17 @@ def main():
         
         # Only add domains that actually exist (from dns_analysis)
         dns_analysis = discovery_results.get('dns_analysis', [])
-        
+
+        # Registrable form of the official domain (e.g. www.scb.co.th -> scb.co.th)
+        # so we can drop the brand's own domain and its subdomains from the
+        # candidate list — those are not phishing clones.
+        try:
+            import tldextract
+            _off_ext = tldextract.extract(official_domain)
+            official_registrable = (_off_ext.top_domain_under_public_suffix or official_domain).lower()
+        except Exception:
+            official_registrable = official_domain.lower()
+
         seen_dns_domains = set()
         for domain_info in dns_analysis:
             domain = domain_info.get('domain', '')
@@ -510,6 +570,19 @@ def main():
 
             # Skip duplicates (dns_analysis may list the same domain multiple times)
             if not domain or domain in seen_dns_domains:
+                continue
+
+            # Skip the official brand domain itself and any of its subdomains
+            # (e.g. www.scb.co.th, api.scb.co.th) — they share the registrable
+            # domain and are legitimate, not clones.
+            try:
+                import tldextract
+                _cand_ext = tldextract.extract(domain)
+                cand_registrable = (_cand_ext.top_domain_under_public_suffix or domain).lower()
+            except Exception:
+                cand_registrable = domain.lower()
+            if cand_registrable == official_registrable:
+                seen_dns_domains.add(domain)
                 continue
 
             # Only include domains that actually resolve
@@ -529,7 +602,17 @@ def main():
                     source = "certificate_transparency"
                 elif any(d.get('domain') == domain for d in discovery_results.get('urlscan_domains', [])):
                     source = "urlscan"
-                
+
+                # typo/CT/AI/pattern sources are brand-derived by construction.
+                # urlscan- or unknown-sourced domains only made it here because a
+                # scanned page referenced the brand — keep them only when the
+                # brand name is literally in the domain, else drop as noise
+                # (e.g. "fourriversmirco.com" for a lazada search).
+                if source in ("urlscan", "unknown"):
+                    if not _has_brand_token(domain, brand_label):
+                        seen_dns_domains.add(domain)
+                        continue
+
                 # Extract real proxy/anonymizer flag from geolocation data
                 geo_data = domain_info.get('geolocation_analysis', {}).get('geolocation_data', [])
                 proxy_hosting = any(g.get('is_proxy') for g in geo_data)
@@ -577,6 +660,11 @@ def main():
                         ext = tldextract.extract(h)
                         reg = (ext.top_domain_under_public_suffix or h).lower()
                         if reg and reg != official_domain and reg not in seen_domains:
+                            # urlscan results must actually reference the brand
+                            # by name — drop unrelated domains that only appeared
+                            # in a scanned page.
+                            if not _has_brand_token(reg, brand_label):
+                                continue
                             # DNS check is mandatory - only add domains that actually exist
                             if _resolve_ip(reg):
                                 candidates.append({
@@ -595,6 +683,7 @@ def main():
     print(f"📋 พบโดเมนที่น่าสงสัยทั้งหมด {len(candidates)} โดเมน")
     print(f"\n🔍 กำลังตรวจสอบโดเมน {len(candidates)} โดเมน...")
     results: List[Dict[str, Any]] = []
+    live_count = 0
     for i, cand in enumerate(candidates, 1):
         cand_domain = cand.get("domain")
         source = cand.get("source")
@@ -634,7 +723,23 @@ def main():
         if not http_reachable:
             continue
 
-        print(f"  [{i}/{len(candidates)}] ตรวจสอบ: {cand_domain}")
+        # Skip parked / for-sale domains entirely. A domain that just redirects
+        # to a GoDaddy/Sedo/Afternic for-sale lander (or serves a generic
+        # parking template) is not an active phishing site — drop it like a dead
+        # domain instead of scoring its registration age. Detected either by the
+        # parking page markers in the body or by a redirect to a known parking
+        # host.
+        text_lc_early = cand_text.lower()
+        parking_hosts = (
+            "godaddy.com", "sedo.com", "afternic.com", "dan.com",
+            "hugedomains.com", "bodis.com", "parkingcrew.net",
+        )
+        redirected_to_parking = any(h in text_lc_early for h in parking_hosts)
+        if _is_parked_domain(text_lc_early) or redirected_to_parking:
+            continue
+
+        live_count += 1
+        print(f"  [{live_count}] ตรวจสอบ: {cand_domain}")
 
         # Optional: submit to urlscan
         urlscan_info = None
@@ -643,6 +748,46 @@ def main():
                 urlscan_info = submit_to_urlscan(cand_url, urlscan_key)
             except Exception:
                 urlscan_info = None
+
+        # Login-path scan: probe common login/auth paths for a live
+        # credential-harvesting form (password input). Domain already passed
+        # the liveness filter above, so this only scans reachable sites.
+        # Run before provider checks so path discovery comes first.
+        print(f"    🔐 ตรวจสอบ login paths...")
+        login_scan = scan_login_paths(cand_url)
+        login_form_found = bool(login_scan.get("found", False))
+        if login_form_found:
+            print(f"      ⚠️ พบ login form ที่: {', '.join(login_scan.get('paths_hit', []))}")
+
+        # Favicon hash comparison: a byte-identical favicon means the candidate
+        # copied the official brand's icon — strong clone signal.
+        print(f"    🖼️  ตรวจสอบ favicon...")
+        cand_favicon_hash = get_favicon_hash(cand_url, cand_text)
+        favicon_match = (
+            official_favicon_hash is not None
+            and cand_favicon_hash is not None
+            and cand_favicon_hash == official_favicon_hash
+        )
+        if favicon_match:
+            print(f"      ⚠️ favicon ตรงกับเว็บหลัก (ก็อปแบรนด์)")
+
+        # Redirect-off-host detection (link cloaking): a typo/clone domain that
+        # 301/302s out to a different registrable host (URL shortener, random
+        # domain) instead of serving its own content is a strong phishing
+        # pattern. A redirect to the official brand's own domain is legitimate
+        # (e.g. paypal.dev -> developer.paypal.com) and not flagged.
+        print(f"    🔀 ตรวจสอบ redirect...")
+        final_host = _redirect_final_host(cand_url)
+        final_registrable = _registrable(final_host) if final_host else ""
+        cand_registrable = _registrable(cand_domain)
+        official_reg = _registrable(official_domain)
+        redirect_off_host = bool(
+            final_registrable
+            and final_registrable != cand_registrable
+            and final_registrable != official_reg
+        )
+        if redirect_off_host:
+            print(f"      ⚠️ redirect ออกนอก host -> {final_host} (link cloaking)")
 
         # Providers for reputation
         print(f"    🔍 ตรวจสอบจาก security providers...")
@@ -685,6 +830,20 @@ def main():
         if free_hosting:
             heuristics_hits.append("free hosting")
 
+        # Login form found via path scan
+        if login_form_found:
+            heuristics_hits.append(
+                f"login form found: {', '.join(login_scan.get('paths_hit', []))}"
+            )
+
+        # Favicon copied from official site
+        if favicon_match:
+            heuristics_hits.append("favicon matches official brand")
+
+        # Redirect off to a different host (link cloaking)
+        if redirect_off_host:
+            heuristics_hits.append(f"redirects off-host to {final_host}")
+
         # WHOIS domain age
         age_days = _whois_age_days(cand_domain) if enable_whois else None
 
@@ -726,6 +885,9 @@ def main():
             domain_age_days=age_days,
             free_hosting=free_hosting,
             hotlink_assets=hotlink,
+            login_form_found=login_form_found,
+            favicon_match=favicon_match,
+            redirect_off_host=redirect_off_host,
             visual_similarity=visual_similarity,
             ssl_issues=ssl_issues,
             redirect_chain=redirect_chain,
@@ -744,6 +906,16 @@ def main():
             "title": title or None,
             "resolved_ip": ip,
             "liveness": liveness,
+            "login_scan": login_scan,
+            "favicon": {
+                "match": favicon_match,
+                "official_hash": official_favicon_hash,
+                "candidate_hash": cand_favicon_hash,
+            },
+            "redirect": {
+                "off_host": redirect_off_host,
+                "final_host": final_host,
+            },
             "tls": tls if tls else None,
             "advanced_analysis": {
                 "url_entropy": url_entropy,

@@ -1033,7 +1033,12 @@ class DomainDiscovery:
         if external_domains:
             external_resolvable = self._pre_filter_domains(target_domain, external_domains, max_workers)
             resolvable_domains.extend(external_resolvable)
-        
+
+        # Deduplicate while preserving order. CT/urlscan often return the same
+        # host many times, which would otherwise be analyzed and emitted
+        # repeatedly in dns_analysis.
+        resolvable_domains = list(dict.fromkeys(resolvable_domains))
+
         # 8. Analyze only resolvable domains (much more efficient!)
         if resolvable_domains:
             
