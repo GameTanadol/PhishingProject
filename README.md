@@ -18,32 +18,41 @@ URL/Domain ของแบรนด์
         ▼
 2. ต่อโดเมน: เช็ค Liveness ก่อน (DNS resolve + HTTP reachable)
    - เข้าไม่ได้ (timeout / connection refused / SSL fail / 4xx-5xx) → ข้ามทิ้งทันที
-   - ไม่เสียเวลาตรวจ provider/analysis กับโดเมนที่ตายไปแล้ว
+   - ตัด official domain + subdomains ออก (ไม่นับเป็น candidate)
+   - ตัด parked/for-sale domain ออก
         │
         ▼
-3. Reputation providers (10 แหล่ง พร้อมกัน)
+3. Login Path Scanner — สแกน 74 common paths หาว่ามี password field หรือเปล่า
         │
         ▼
-4. Heuristics — keyword น่าสงสัย, form, hotlink โลโก้จริง, free hosting,
-   ตัดทิ้งถ้าเป็น domain-parking/for-sale page
+4. Favicon Hash — hash favicon แบบ Shodan (mmh3) เทียบกับ official site
         │
         ▼
-5. Advanced analysis — SSL, redirect chain, JS obfuscation, form analysis,
+5. Redirect-Off-Host — ตรวจว่า domain redirect ออกไปยัง host อื่น (link cloaking)
+        │
+        ▼
+6. Reputation providers (11 แหล่ง)
+        │
+        ▼
+7. Heuristics — keyword น่าสงสัย, form, hotlink โลโก้จริง, free hosting
+        │
+        ▼
+8. Advanced analysis — SSL, redirect chain, JS obfuscation, form analysis,
    URL entropy, DNS analysis, visual similarity (เทียบกับเว็บจริง)
         │
         ▼
-6. Network/registration signals (ของจริง ไม่ใช่ mock)
+9. Network/registration signals (ของจริง ไม่ใช่ mock)
    - Geolocation + proxy/anonymizer flag (ip-api.com)
    - อายุโดเมน (WHOIS, fallback เป็น RDAP สำหรับ TLD ที่ WHOIS ใช้ไม่ได้ เช่น .co.th)
         │
         ▼
-7. ML scoring (feature-based)
+10. ML scoring (feature-based)
         │
         ▼
-8. รวมคะแนน (compute_score_v3) → label: Phishing / Suspicious / Benign
+11. รวมคะแนน (compute_score_v3) → label: Phishing / Suspicious / Benign
         │
         ▼
-9. บันทึกผลลง data/results_<brand>_<timestamp>.json
+12. บันทึกผลลง data/results_<brand>_<timestamp>.json
 ```
 
 ## ✨ คุณสมบัติหลัก
@@ -113,6 +122,9 @@ provider ไม่ throw exception ออกมา — error ถูกจับ�
 | URL entropy > 4.5 | +8 |
 | DNS issues | +6 |
 | Proxy/anonymizer hosting (geolocation จริง) | +10 |
+| Login form พบที่ common paths | +10 |
+| Favicon ตรงกับ official site (byte-identical) | +15 |
+| Redirect ออกไปยัง host อื่น (link cloaking) | +18 |
 | Geolocation risk score (scaled) | สูงสุด +8 |
 | Historical/registration risk (WHOIS จริง) | สูงสุด +6 |
 
@@ -182,12 +194,15 @@ python main.py
 🔎 กำลังค้นหาโดเมนที่น่าสงสัยสำหรับ: paypal.com
 📋 พบโดเมนที่น่าสงสัยทั้งหมด 30 โดเมน
 
-  [1/30] ตรวจสอบ: paygpal.com
+  [1/N] ตรวจสอบ: paygpal.com
+    🔑 สแกน login paths...
+    🖼️ ตรวจสอบ favicon...
+    🔀 ตรวจสอบ redirect...
     🔍 ตรวจสอบจาก security providers...
     🔬 กำลังวิเคราะห์ขั้นสูง...
     🤖 กำลังวิเคราะห์ด้วย Machine Learning...
     📊 คะแนน: 27 (Benign)
-  [3/30] ตรวจสอบ: ...        ← เลขกระโดดได้ถ้าโดเมนก่อนหน้าเข้าไม่ได้ (ถูกข้ามแบบเงียบ)
+  [2/N] ตรวจสอบ: ...        ← N = จำนวนโดเมนที่ผ่าน liveness check เท่านั้น
 
 📈 สรุปผลการตรวจสอบ:
    - โดเมนทั้งหมด: 30
@@ -226,7 +241,9 @@ Phishing Detection/
     │   └── threatfox.py
     └── utils/
         ├── http.py               # fetch_text / fetch_json / post_json / post_form
-        └── text.py               # text processing utilities
+        ├── text.py               # text processing utilities
+        ├── login_scanner.py      # สแกน 74 common login paths หา password field
+        └── favicon.py            # favicon hash (Shodan-style mmh3) สำหรับเทียบ official
 ```
 
 ## 🔧 Dependencies (`requirements.txt`)
@@ -236,6 +253,8 @@ Phishing Detection/
 - **python-whois** — WHOIS lookup (อย่าใช้แพ็กเกจ `whois` เฉยๆ — คนละตัว ไม่มี `.whois()` method)
 - **python-dotenv** — โหลด `.env`
 - **beautifulsoup4** — parse HTML
+- **lxml** — HTML parser สำหรับ BeautifulSoup (login scanner)
+- **mmh3** — MurmurHash3 สำหรับ favicon hashing (Shodan-style)
 - **dnspython** — DNS resolution (A/MX/TXT records)
 
 ## 📊 รูปแบบผลลัพธ์ JSON
