@@ -1,4 +1,4 @@
-# 🛡️ ระบบตรวจจับเว็บไซต์ฟิชชิ่ง (Phishing Detection System)
+# 🛡️ ระบบตรวจจับเว็บไซต์ฟิชชิ่ง (Phishing Detection System) v1.4
 
 ระบบตรวจจับโดเมนปลอม/โดเมนแอบอ้างแบรนด์ (typosquatting, brand impersonation) โดยรับโดเมนจริงของแบรนด์ 1 ตัว แล้วค้นหาโดเมนที่น่าสงสัยโดยอัตโนมัติ จากนั้นตรวจสอบแต่ละโดเมนด้วยหลายแหล่งข้อมูลพร้อมกัน (threat-intel reputation, heuristics, การวิเคราะห์เว็บขั้นสูง, ML) แล้วให้คะแนนความเสี่ยงออกมาเป็นรายงาน JSON
 
@@ -31,28 +31,31 @@ URL/Domain ของแบรนด์
 5. Redirect-Off-Host — ตรวจว่า domain redirect ออกไปยัง host อื่น (link cloaking)
         │
         ▼
-6. Reputation providers (11 แหล่ง)
+6. DNS Blocklist — Quad9 + Spamhaus DBL (ไม่ต้องใช้ API key)
         │
         ▼
-7. Heuristics — keyword น่าสงสัย, form, hotlink โลโก้จริง, free hosting
+7. Reputation providers (11 แหล่ง)
         │
         ▼
-8. Advanced analysis — SSL, redirect chain, JS obfuscation, form analysis,
+8. Heuristics — keyword density (≥3 คำ + ≥0.2% ของเนื้อหา), form, hotlink โลโก้จริง, free hosting
+        │
+        ▼
+9. Advanced analysis — SSL, redirect chain, JS obfuscation, form analysis,
    URL entropy, DNS analysis, visual similarity (เทียบกับเว็บจริง)
         │
         ▼
-9. Network/registration signals (ของจริง ไม่ใช่ mock)
-   - Geolocation + proxy/anonymizer flag (ip-api.com)
-   - อายุโดเมน (WHOIS, fallback เป็น RDAP สำหรับ TLD ที่ WHOIS ใช้ไม่ได้ เช่น .co.th)
+10. Network/registration signals (ของจริง ไม่ใช่ mock)
+    - Geolocation + proxy/anonymizer flag (ip-api.com)
+    - อายุโดเมน (WHOIS, fallback เป็น RDAP สำหรับ TLD ที่ WHOIS ใช้ไม่ได้ เช่น .co.th)
         │
         ▼
-10. ML scoring (feature-based)
+11. ML scoring (feature-based)
         │
         ▼
-11. รวมคะแนน (compute_score_v3) → label: Phishing / Suspicious / Benign
+12. รวมคะแนน (compute_score_v3 + aggregate_provider_score) → label: Phishing / Suspicious / Benign
         │
         ▼
-12. บันทึกผลลง data/results_<brand>_<timestamp>.json
+13. บันทึกผลลง data/results_<brand>_<timestamp>.json
 ```
 
 ## ✨ คุณสมบัติหลัก
@@ -104,14 +107,17 @@ provider ไม่ throw exception ออกมา — error ถูกจับ�
 
 ### 📊 ระบบให้คะแนน (`src/scoring.py` — `compute_score_v3`)
 
-หลักการสำคัญ: **นับจำนวนแหล่งข่าวกรองที่ตรงกัน (multi-source confirmation)** เพื่อลด false positive จากแหล่งข้อมูลเดียวที่ไม่แน่นอน
+หลักการสำคัญ: **weighted provider score** (v1.4) — แทนที่จะนับแค่จำนวน provider ที่ flag ระบบนำ weight จริงของแต่ละ provider มารวมกัน (VT detect หนัก = score สูงกว่า OTX detect เบา) จากนั้นบวก multi-source bonus เมื่อมีหลาย provider ยืนยันพร้อมกัน
 
 | สัญญาณ | คะแนน |
 |---|---|
-| Reputation hit จาก 2+ แหล่งพร้อมกัน | +35 |
-| Reputation hit จากแหล่งเดียว | +15 |
-| Keyword phishing indicators | +18 |
+| Weighted provider score (aggregate จาก 11 provider, cap 60) | สูงสุด +60 |
+| Multi-source bonus (3+ provider hit) | +10 |
+| Multi-source bonus (2 provider hit) | +5 |
+| DNS Blocklist — Quad9 หรือ Spamhaus DBL | +20 |
+| Keyword phishing density (≥3 คำ + form) | +18 |
 | โดเมนอายุ < 90 วัน | +12 |
+| Login form พบที่ common paths | +10 |
 | Free hosting | +8 |
 | Hotlink โลโก้แบรนด์จริง | +8 |
 | Visual similarity > 0.8 | +15 |
@@ -122,7 +128,6 @@ provider ไม่ throw exception ออกมา — error ถูกจับ�
 | URL entropy > 4.5 | +8 |
 | DNS issues | +6 |
 | Proxy/anonymizer hosting (geolocation จริง) | +10 |
-| Login form พบที่ common paths | +10 |
 | Favicon ตรงกับ official site (byte-identical) | +15 |
 | Redirect ออกไปยัง host อื่น (link cloaking) | +18 |
 | Geolocation risk score (scaled) | สูงสุด +8 |
@@ -342,6 +347,23 @@ Phishing Detection/
   }
 }
 ```
+
+## 📝 Changelog
+
+### v1.4
+- **Homoglyph detection แม่นขึ้น** — ตรวจเฉพาะ digit ที่อยู่ในตำแหน่ง substitution จริง (`g00gle`, `paypa1`) ไม่ flag hostname ปกติ (`mail1`, `account1`, `web1`)
+- **Weighted provider score** — `aggregate_provider_score()` รวม weight จาก 11 provider แทนแค่นับจำนวน hit ทำให้ VT detect 10 vendor = score สูงกว่า OTX pulse เบา
+- **DNS Blocklist (Quad9 + Spamhaus DBL)** — ตรวจสอบผ่าน DNS โดยตรง ไม่ต้องใช้ API key เพิ่ม signal +20 คุณภาพสูง
+- **Keyword density** — เปลี่ยนจาก "มีคำ phishing แม้แต่คำเดียว" เป็น ≥3 คำ + density ≥0.2% ลด false positive จาก navigation bar
+- **Redirect tracking ไม่ fetch ซ้ำ** — `fetch_text()` return `final_url` หลัง redirect ตรวจ off-host redirect จาก fetch เดียวกัน ประหยัด 1 HTTP round-trip ต่อ candidate
+
+### v1.3
+- เพิ่ม Login Scanner, Favicon Hash, Redirect-Off-Host detection
+- เพิ่ม PhishTank, IPQualityScore, ThreatFox providers
+- WHOIS fallback เป็น RDAP สำหรับ TLD ที่ปฏิเสธ raw socket
+
+### v1.2
+- Initial release — pipeline พื้นฐาน, 7 providers, heuristics, discovery
 
 ## ⚠️ ข้อควรระวัง
 
