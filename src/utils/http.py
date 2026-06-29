@@ -20,10 +20,10 @@ def _limited_get(
     max_redirects: int = 3,
     max_bytes: Optional[int] = None,
     retries: int = 1,
-) -> Tuple[Optional[bytes], Optional[requests.Response], Optional[str]]:
+) -> Tuple[Optional[bytes], Optional[requests.Response], Optional[str], str]:
     """Perform a GET with a manual redirect limit and optional size cap.
 
-    Returns (content_bytes or None, last_response or None, error_message or None)
+    Returns (content_bytes or None, last_response or None, error_message or None, final_url)
     """
     sess = requests.Session()
     sess.headers.update({"User-Agent": DEFAULT_UA})
@@ -40,14 +40,12 @@ def _limited_get(
             resp: Optional[requests.Response] = None
             while True:
                 resp = sess.get(current_url, params=params, timeout=timeout, allow_redirects=False, stream=True)
-                # Handle redirects manually
                 if 300 <= resp.status_code < 400 and "Location" in resp.headers and remaining_redirects > 0:
-                    current_url = requests.compat.urljoin(current_url, resp.headers["Location"])  # follow
+                    current_url = requests.compat.urljoin(current_url, resp.headers["Location"])
                     remaining_redirects -= 1
                     continue
                 break
 
-            # Read up to max_bytes if provided
             content = b""
             if max_bytes is None:
                 content = resp.content
@@ -59,12 +57,12 @@ def _limited_get(
                             content = content[:max_bytes]
                             break
 
-            return content, resp, None
+            return content, resp, None, current_url
         except Exception as e:
             last_err = str(e)
             time.sleep(0.35)
             continue
-    return None, None, last_err or "Unknown error"
+    return None, None, last_err or "Unknown error", url
 
 
 def fetch_text(
@@ -77,9 +75,9 @@ def fetch_text(
     max_bytes: Optional[int] = 2 * 1024 * 1024,
     retries: int = 1,
     encoding: Optional[str] = None,
-) -> Tuple[Optional[str], Optional[int], Optional[str]]:
-    """Fetch text content with safety limits. Returns (text, status_code, error)."""
-    content, resp, err = _limited_get(
+) -> Tuple[Optional[str], Optional[int], Optional[str], str]:
+    """Fetch text content with safety limits. Returns (text, status_code, error, final_url)."""
+    content, resp, err, final_url = _limited_get(
         url,
         headers=headers,
         params=params,
@@ -89,15 +87,15 @@ def fetch_text(
         retries=retries,
     )
     if err:
-        return None, None, err
+        return None, None, err, final_url
     if resp is None:
-        return None, None, "No response"
+        return None, None, "No response", final_url
     try:
         enc = encoding or resp.encoding or "utf-8"
         text = content.decode(enc, errors="replace") if content is not None else ""
-        return text, resp.status_code, None
+        return text, resp.status_code, None, final_url
     except Exception as e:
-        return None, resp.status_code if resp else None, str(e)
+        return None, resp.status_code if resp else None, str(e), final_url
 
 
 def fetch_json(
@@ -111,7 +109,7 @@ def fetch_json(
     retries: int = 1,
 ) -> Tuple[Optional[dict], Optional[int], Optional[str]]:
     """Fetch JSON with safety limits. Returns (json_obj, status_code, error)."""
-    text, status, err = fetch_text(
+    text, status, err, _ = fetch_text(
         url,
         headers=headers,
         params=params,

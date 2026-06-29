@@ -20,7 +20,7 @@ from src.providers.phishtank import check_phishtank_url
 from src.providers.ipqualityscore import check_ipqs_url
 from src.providers.threatfox import check_threatfox_domain
 from src.heuristics import run_heuristics
-from src.scoring import compute_score_v2, compute_score_v3
+from src.scoring import compute_score_v2, compute_score_v3, aggregate_provider_score
 from src.advanced_analysis import comprehensive_analysis, calculate_visual_similarity
 from src.ml_enhancement import enhanced_phishing_detection
 from src.discovery import discover_domains
@@ -260,6 +260,51 @@ def _rdap_age_days(registrable: str) -> Optional[int]:
         return None
     except Exception:
         return None
+
+
+def _dns_blocklist_check(domain: str) -> bool:
+    """Query Quad9 + Spamhaus DBL via DNS — no API key required.
+
+    Quad9 (9.9.9.9) returns NXDOMAIN for blocked domains.
+    Spamhaus DBL: <domain>.dbl.spamhaus.org → A record exists if listed.
+    Returns True if either blocklist flags the domain.
+    """
+    import dns.resolver
+
+    # Quad9: resolve via 9.9.9.9; blocked domains return NXDOMAIN/SERVFAIL
+    try:
+        resolver = dns.resolver.Resolver(configure=False)
+        resolver.nameservers = ["9.9.9.9"]
+        resolver.timeout = 5
+        resolver.lifetime = 5
+        resolver.resolve(domain, "A")
+        quad9_blocked = False
+    except dns.resolver.NXDOMAIN:
+        quad9_blocked = True
+    except dns.resolver.NoAnswer:
+        quad9_blocked = False
+    except Exception:
+        quad9_blocked = False
+
+    if quad9_blocked:
+        return True
+
+    # Spamhaus DBL: <domain>.dbl.spamhaus.org returns A if listed
+    try:
+        resolver2 = dns.resolver.Resolver(configure=False)
+        resolver2.nameservers = ["8.8.8.8"]
+        resolver2.timeout = 5
+        resolver2.lifetime = 5
+        dbl_query = f"{domain}.dbl.spamhaus.org"
+        answers = resolver2.resolve(dbl_query, "A")
+        # Any A record in 127.0.1.x = listed
+        for rdata in answers:
+            if str(rdata).startswith("127.0.1."):
+                return True
+    except Exception:
+        pass
+
+    return False
 
 
 def _provider_checks(
@@ -527,7 +572,7 @@ def main():
 
     # Fetch official site text once (for similarity)
     print(f"🔍 กำลังดึงข้อมูลจากเว็บไซต์หลัก: {official_domain}")
-    official_text, _, _ = fetch_text(official_url, timeout=15, max_bytes=2 * 1024 * 1024, retries=1)
+    official_text, _, _, _ = fetch_text(official_url, timeout=15, max_bytes=2 * 1024 * 1024, retries=1)
     official_text = official_text or ""
     print("✅ ดึงข้อมูลเว็บไซต์หลักเสร็จแล้ว")
 
@@ -693,8 +738,9 @@ def main():
         # DNS
         ip = _resolve_ip(cand_domain)
 
-        # Fetch candidate text (lightweight)
-        cand_text, status_code, fetch_err = fetch_text(
+        # Fetch candidate — capture final URL after redirects so we can
+        # detect off-host redirect without a second HTTP round-trip.
+        cand_text, status_code, fetch_err, fetch_final_url = fetch_text(
             cand_url, timeout=12, max_redirects=3, max_bytes=2 * 1024 * 1024, retries=1
         )
         cand_text = cand_text or ""
@@ -777,7 +823,17 @@ def main():
         # pattern. A redirect to the official brand's own domain is legitimate
         # (e.g. paypal.dev -> developer.paypal.com) and not flagged.
         print(f"    🔀 ตรวจสอบ redirect...")
-        final_host = _redirect_final_host(cand_url)
+        # Use final URL captured during fetch — no extra HTTP round-trip needed.
+        final_host = (urlparse(fetch_final_url).hostname or "").lower() or None
+        # If fetch_final_url == cand_url the server didn't redirect; fall back
+        # to _redirect_final_host only when fetch gave us no redirect info
+        # (i.e. fetch itself errored and we got no final URL movement).
+        if fetch_final_url == cand_url and fetch_err is None:
+            # No redirect happened during fetch — check deeper via requests
+            # (fetch stops at max_redirects=3; catch chains beyond that).
+            deeper_host = _redirect_final_host(cand_url)
+            if deeper_host and deeper_host != (urlparse(cand_url).hostname or "").lower():
+                final_host = deeper_host
         final_registrable = _registrable(final_host) if final_host else ""
         cand_registrable = _registrable(cand_domain)
         official_reg = _registrable(official_domain)
@@ -801,14 +857,19 @@ def main():
         text_lc = cand_text.lower()
         has_form = "<form" in text_lc
         kw_matches: Set[str] = set()
-        # Extract explicit keywords
         for m in set(x.lower() for x in KEYWORD_RE.findall(text_lc)):
             kw_matches.add(m)
         if has_form:
             heuristics_hits.append("form detected")
         for k in sorted(kw_matches):
             heuristics_hits.append(f"keyword:{k}")
-        keyword_indicators = has_form and bool(kw_matches)
+
+        # Keyword density: require >=3 distinct phishing keywords AND a form.
+        # A single "login" in the nav does not trigger — phishing pages repeat
+        # credential-harvesting language throughout the page.
+        word_count = max(len(text_lc.split()), 1)
+        kw_density = len(kw_matches) / word_count
+        keyword_indicators = has_form and len(kw_matches) >= 3 and kw_density >= 0.002
 
         # Parked/for-sale domain pages reuse generic templates that often
         # contain a search form plus brand-unrelated keywords (e.g. "secure",
@@ -869,9 +930,17 @@ def main():
         url_entropy = advanced_analysis["url_entropy"]
         dns_issues = advanced_analysis["dns_analysis"]["suspicious"]
 
-        # Reputation aggregation (count distinct sources to gate false positives)
+        # Reputation aggregation — weighted score + hit count for multi-source bonus
         reputation_sources = [p.get("name") for p in providers if p.get("hit")]
         reputation_hit_count = len(reputation_sources)
+        provider_score, _ = aggregate_provider_score(providers)
+
+        # DNS blocklist (Quad9 + Spamhaus) — high-confidence, no API key needed
+        print(f"    🛡️  ตรวจสอบ DNS blocklist...")
+        dns_blocklist_hit = _dns_blocklist_check(cand_domain)
+        if dns_blocklist_hit:
+            heuristics_hits.append("dns blocklist (Quad9/Spamhaus)")
+            print(f"      ⚠️  โดเมนถูก block โดย Quad9/Spamhaus")
 
         # Real network/registration signals from discovery (ip-api + WHOIS)
         proxy_hosting = bool(cand.get("proxy_hosting", False))
@@ -898,6 +967,8 @@ def main():
             proxy_hosting=proxy_hosting,
             geolocation_score=geolocation_score,
             historical_score=historical_score,
+            provider_score=provider_score,
+            dns_blocklist_hit=dns_blocklist_hit,
         )
 
         # Evidence

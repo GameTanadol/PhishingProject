@@ -36,7 +36,7 @@ def check_openphish(url: str, domain: str) -> Dict[str, Any]:
         "details": {},
     }
 
-    text, status, err = fetch_text(
+    text, status, err, _ = fetch_text(
         "https://openphish.com/feed.txt", timeout=20, max_bytes=10 * 1024 * 1024, retries=1
     )
     if err or not text:

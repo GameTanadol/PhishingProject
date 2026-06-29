@@ -19,40 +19,69 @@ def shannon_entropy(text: str) -> float:
     return entropy
 
 
-SUSPICIOUS_SEQ: Iterable[str] = (
-    "rn",  # can resemble 'm'
-    "vv",  # can resemble 'w'
+_SWAP_PAIRS = (
+    ("rn", "m"),
+    ("vv", "w"),
+    ("cl", "d"),
+    ("li", "h"),
 )
 
-SUSPICIOUS_CHARS: Iterable[str] = (
-    "0",  # zero looks like 'o'
-    "o",
-    "O",
-    "l",  # lowercase L looks like 'I'
-    "I",
-    "1",  # one looks like 'l'
-)
+_MIXED_RE = re.compile(r"[a-z]")
+_DIGIT_01_RE = re.compile(r"[01]")
+
+
+def _label_has_digit_homoglyph(label: str) -> bool:
+    """Return True if label mixes letters with 0/1 in a suspicious way.
+
+    Rules:
+    - Label must contain BOTH letters and at least one 0 or 1.
+    - Label must have >= 4 chars total (avoids short tokens like 'a1').
+    - A leading or trailing digit is only suspicious when the rest of the
+      label is 3+ letters (e.g. 'paypa1' yes, 'web1' no, 'api1' no).
+    """
+    if not _MIXED_RE.search(label) or not _DIGIT_01_RE.search(label):
+        return False
+    if len(label) < 4:
+        return False
+    letters = _MIXED_RE.findall(label)
+    if len(letters) < 3:
+        return False
+    # If a run of 0/1 digits is sandwiched between letters, flag (g00gle, faceb00k)
+    for m in re.finditer(r"[01]+", label):
+        start, end = m.start(), m.end()
+        before = label[start - 1] if start > 0 else ""
+        after = label[end] if end < len(label) else ""
+        if before.isalpha() and after.isalpha():
+            return True
+    # Trailing 0/1 after exactly 4-5 alpha chars: paypa1 (5), binance→b1nance edge.
+    # Longer prefixes (account1, support1) are too ambiguous — skip.
+    if label and _DIGIT_01_RE.search(label[-1]):
+        prefix = label[:-1]
+        if prefix.isalpha() and len(prefix) == 5:
+            return True
+    return False
 
 
 def has_homoglyphs(hostname: str) -> bool:
-    """Very simple homoglyph/typo suspicion check.
+    """Context-aware homoglyph/typo check.
 
-    Flags if:
-    - punycode (xn--) is present
-    - contains suspicious sequences like 'rn', 'vv'
-    - contains digits/letters known to be swapped: 0/O, l/I/1
+    Flags:
+    - punycode label (xn--) — IDN homoglyph attack
+    - digits 0/1 mixed with letters in suspicious position (g00gle, paypa1)
+    - confusable sequences that produce a different word (rn->m, vv->w)
+
+    Does NOT flag normal numeric labels: web1, api1, mail2, account1.
     """
     if not hostname:
         return False
     host = hostname.lower()
     if host.startswith("xn--") or ".xn--" in host:
         return True
-    for seq in SUSPICIOUS_SEQ:
-        if seq in host:
-            return True
-    # if any of the suspicious characters appears adjacent to letters, flag
-    for ch in SUSPICIOUS_CHARS:
-        if ch in host:
+    for part in host.split("."):
+        for seq, _ in _SWAP_PAIRS:
+            if seq in part:
+                return True
+        if _label_has_digit_homoglyph(part):
             return True
     return False
 

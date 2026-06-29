@@ -134,7 +134,7 @@ def run_heuristics(url: str, domain: str, enable_whois: bool = True) -> List[Dic
         )
 
     # 6) Lightweight HTML fetch: <form> + keywords (+25)
-    text, status, err = fetch_text(url, timeout=12, max_redirects=3, max_bytes=2 * 1024 * 1024, retries=1)
+    text, status, err, _ = fetch_text(url, timeout=12, max_redirects=3, max_bytes=2 * 1024 * 1024, retries=1)
     html_flag = False
     reason = None
     if not err and text:

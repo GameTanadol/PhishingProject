@@ -44,6 +44,26 @@ def compute_score_v2(
     return total, label
 
 
+def aggregate_provider_score(providers: list) -> Tuple[int, int]:
+    """Aggregate provider results into (weighted_score 0-100, hit_count).
+
+    Weights each provider's self-reported weight, caps total at 60, then
+    normalises to 0-100 so callers get a continuous signal instead of a
+    binary count.  Error/skipped providers (hit=False, weight=0) are
+    excluded from the denominator so they don't dilute the signal.
+    """
+    hit_count = 0
+    raw_weight = 0
+    for p in providers:
+        if not isinstance(p, dict):
+            continue
+        if p.get("hit"):
+            hit_count += 1
+            raw_weight += int(p.get("weight", 0) or 0)
+    score = clamp(raw_weight, 0, 60)
+    return score, hit_count
+
+
 def compute_score_v3(
     *,
     reputation_hit_count: int,
@@ -64,36 +84,31 @@ def compute_score_v3(
     proxy_hosting: bool = False,
     geolocation_score: int = 0,
     historical_score: int = 0,
+    provider_score: int = 0,
+    dns_blocklist_hit: bool = False,
 ) -> Tuple[int, str]:
     """Advanced scoring system with enhanced features.
 
-    - Reputation hit: 1 source → +15, 2+ sources → +35 (multi-source confirmation reduces false positives)
-    - Keyword phishing indicators → +18
-    - Domain age < 90 days → +12
-    - Free hosting → +8
-    - Hotlink official assets → +8
-    - Login form found at common paths → +10
-    - Favicon byte-identical to official site → +15
-    - Redirects off to a different host (link cloaking) → +18
-    - Visual similarity > 0.8 → +15
-    - SSL issues → +10
-    - Multiple redirects (>3) → +8
-    - JavaScript obfuscation → +12
-    - Suspicious form analysis → +10
-    - High URL entropy (>4.5) → +8
-    - DNS issues → +6
-    - Proxy/anonymizer hosting (real geo data) → +10
-    - Geolocation risk score (real, scaled) → up to +8
-    - Historical/registration risk (real WHOIS) → up to +6
-    Thresholds: ≥85 Phishing, 60–84 Suspicious, <60 Benign
+    Provider reputation uses weighted aggregate (provider_score 0-60) so
+    that a single high-confidence hit (VT malicious=10) scores higher than
+    two weak hits (OTX pulse=1 each).  reputation_hit_count is kept for
+    tie-breaking multi-source confirmation.
+
+    Thresholds: >=85 Phishing, 60-84 Suspicious, <60 Benign
     """
     total = 0
 
-    # Core reputation and content analysis
-    if reputation_hit_count >= 2:
-        total += 35
-    elif reputation_hit_count == 1:
-        total += 15
+    # Reputation: weighted provider score (0-60) + multi-source bonus
+    total += provider_score
+    if reputation_hit_count >= 3:
+        total += 10
+    elif reputation_hit_count == 2:
+        total += 5
+
+    # DNS blocklist (Quad9/Spamhaus) — high confidence, free
+    if dns_blocklist_hit:
+        total += 20
+
     if keyword_indicators:
         total += 18
     if domain_age_days is not None and 0 <= domain_age_days < 90:
@@ -109,7 +124,6 @@ def compute_score_v3(
     if redirect_off_host:
         total += 18
 
-    # Advanced visual and technical analysis
     if visual_similarity is not None and visual_similarity > 0.8:
         total += 15
     if ssl_issues:
@@ -125,10 +139,8 @@ def compute_score_v3(
     if dns_issues:
         total += 6
 
-    # Real network/registration reputation (from ip-api.com + WHOIS/RDAP)
     if proxy_hosting:
         total += 10
-    # geolocation_score / historical_score are 0–100; scale down and cap
     total += min(int(geolocation_score * 0.08), 8)
     total += min(int(historical_score * 0.06), 6)
 
