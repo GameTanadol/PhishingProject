@@ -1,4 +1,4 @@
-# 🛡️ ระบบตรวจจับเว็บไซต์ฟิชชิ่ง (Phishing Detection System) v1.4
+# 🛡️ ระบบตรวจจับเว็บไซต์ฟิชชิ่ง (Phishing Detection System) v1.5
 
 ระบบตรวจจับโดเมนปลอม/โดเมนแอบอ้างแบรนด์ (typosquatting, brand impersonation) โดยรับโดเมนจริงของแบรนด์ 1 ตัว แล้วค้นหาโดเมนที่น่าสงสัยโดยอัตโนมัติ จากนั้นตรวจสอบแต่ละโดเมนด้วยหลายแหล่งข้อมูลพร้อมกัน (threat-intel reputation, heuristics, การวิเคราะห์เว็บขั้นสูง, ML) แล้วให้คะแนนความเสี่ยงออกมาเป็นรายงาน JSON
 
@@ -9,7 +9,8 @@ URL/Domain ของแบรนด์
         │
         ▼
 1. Discovery — สร้างรายชื่อโดเมนที่น่าสงสัย
-   - typo variations / AI variations / keyboard-adjacent typo
+   - typo variations ผ่าน **dnstwist** (omission/transposition/bitsquatting/
+     homoglyph ฯลฯ) + TLD variation + keyword-combo (login-brand.com ฯลฯ)
    - Certificate Transparency log
    - urlscan.io search
    - กรองด้วย DNS resolve จริงเท่านั้น (ตัดโดเมนไม่มีตัวตนทิ้ง)
@@ -18,17 +19,24 @@ URL/Domain ของแบรนด์
         ▼
 2. ต่อโดเมน: เช็ค Liveness ก่อน (DNS resolve + HTTP reachable)
    - เข้าไม่ได้ (timeout / connection refused / SSL fail / 4xx-5xx) → ข้ามทิ้งทันที
+     (429 ได้ retry พร้อม backoff ก่อนตัดสินว่าเข้าไม่ได้จริง)
    - ตัด official domain + subdomains ออก (ไม่นับเป็น candidate)
    - ตัด parked/for-sale domain ออก
         │
         ▼
-3. Login Path Scanner — สแกน 74 common paths หาว่ามี password field หรือเปล่า
+3. Login Path Scanner — สแกน common paths (รวม root `/`) หาว่ามี password
+   field หรือเปล่า ผ่าน BeautifulSoup parsing จริง + headless-browser
+   fallback สำหรับฟอร์มที่ render ด้วย JavaScript (SPA)
         │
         ▼
 4. Favicon Hash — hash favicon แบบ Shodan (mmh3) เทียบกับ official site
         │
         ▼
-5. Redirect-Off-Host — ตรวจว่า domain redirect ออกไปยัง host อื่น (link cloaking)
+5. Redirect-Off-Host — ตรวจ redirect แบบ hybrid: HTTP 301/302 → JS/meta-
+   refresh (regex) → headless-browser fallback สำหรับ multi-hop bounce chain
+   (เช่น typo-domain → URL shortener → affiliate/gambling site) โดเมนที่
+   redirect ออกไป host อื่น (ไม่ใช่ตัวเอง/ไม่ใช่ official) หรือไปยัง parking
+   marketplace ถูก **ตัดออกจากผลลัพธ์ทันที** ไม่เข้าสู่ขั้นตอนให้คะแนน
         │
         ▼
 6. DNS Blocklist — Quad9 + Spamhaus DBL (ไม่ต้องใช้ API key)
@@ -61,7 +69,14 @@ URL/Domain ของแบรนด์
 ## ✨ คุณสมบัติหลัก
 
 ### 🔍 การค้นหาโดเมนที่น่าสงสัย (`src/discovery.py`)
-- Typo variations (substitution, keyboard-adjacent, cultural/language variation)
+- **Typo variations ผ่าน dnstwist** — permutation engine มาตรฐานวงการ
+  ครอบคลุม omission/transposition/repetition/vowel-swap/replacement/
+  addition/insertion/bitsquatting/hyphenation/IDN-homoglyph ฯลฯ เรียงตาม
+  priority ที่คนจดโดเมนจริงใช้บ่อย (ASCII typo ก่อน, homoglyph ท้ายสุด)
+  ผลลัพธ์ deterministic — รันซ้ำได้ candidate ชุดเดิมทุกครั้ง
+- TLD variation (netflix.net, netflix.io, ...) + keyword-combo
+  (login-netflix.com, netflix-verify.com, ...) — จองโควตาแยกจาก typo กัน
+  ไม่ให้ dnstwist เบียดกลุ่มอื่นหาย
 - Certificate Transparency log search
 - urlscan.io domain search
 - กรองเฉพาะโดเมนที่ resolve DNS ได้จริง พร้อม dedupe กันโดเมนซ้ำ
@@ -129,7 +144,6 @@ provider ไม่ throw exception ออกมา — error ถูกจับ�
 | DNS issues | +6 |
 | Proxy/anonymizer hosting (geolocation จริง) | +10 |
 | Favicon ตรงกับ official site (byte-identical) | +15 |
-| Redirect ออกไปยัง host อื่น (link cloaking) | +18 |
 | Geolocation risk score (scaled) | สูงสุด +8 |
 | Historical/registration risk (WHOIS จริง) | สูงสุด +6 |
 
@@ -139,6 +153,13 @@ provider ไม่ throw exception ออกมา — error ถูกจับ�
 - ✅ **Benign**: คะแนน < 60
 
 โดเมนที่เข้าเว็บไม่ได้จริง (liveness fail) จะไม่ถูกคิดคะแนนเลย — ถูกตัดออกจากผลตั้งแต่ก่อนเข้าขั้นตอนนี้
+
+**v1.5 — Redirect-off-host ไม่ใช่ signal บวกคะแนนอีกต่อไป**: โดเมนที่ redirect
+ออกไป host อื่น (affiliate bounce, parking marketplace, ad network) ไม่ได้
+serve เนื้อหาแอบอ้างแบรนด์ด้วยตัวเอง จึง **ตัดออกจากผลลัพธ์ทั้งหมดตั้งแต่ก่อน
+เข้าขั้นตอนให้คะแนน** แทนที่จะให้ +18 คะแนนแล้วขึ้น label ตามเดิม (v1.4)
+ยกเว้น redirect ไปยัง official brand domain เอง ซึ่งถือว่าปกติและยังคงถูกนำ
+มาคิดคะแนนต่อ
 
 ## 🚀 การติดตั้ง
 
@@ -158,6 +179,7 @@ cd "Phishing Detection"
 2. **ติดตั้ง dependencies**
 ```bash
 pip install -r requirements.txt
+python -m playwright install chromium
 ```
 
 3. **ตั้งค่า API Keys** สร้างไฟล์ `.env` ในโฟลเดอร์หลัก:
@@ -247,7 +269,7 @@ Phishing Detection/
     └── utils/
         ├── http.py               # fetch_text / fetch_json / post_json / post_form
         ├── text.py               # text processing utilities
-        ├── login_scanner.py      # สแกน 74 common login paths หา password field
+        ├── login_scanner.py      # สแกน common login paths (รวม root) หา password field
         └── favicon.py            # favicon hash (Shodan-style mmh3) สำหรับเทียบ official
 ```
 
@@ -261,6 +283,10 @@ Phishing Detection/
 - **lxml** — HTML parser สำหรับ BeautifulSoup (login scanner)
 - **mmh3** — MurmurHash3 สำหรับ favicon hashing (Shodan-style)
 - **dnspython** — DNS resolution (A/MX/TXT records)
+- **dnstwist** — typo-permutation engine สำหรับ discovery (v1.5)
+- **playwright** — headless Chromium สำหรับ JS-redirect detection และ
+  SPA login-form fallback (v1.5) — หลัง `pip install` ต้องรัน
+  `python -m playwright install chromium` เพิ่มด้วย
 
 ## 📊 รูปแบบผลลัพธ์ JSON
 
@@ -350,6 +376,31 @@ Phishing Detection/
 
 ## 📝 Changelog
 
+### v1.5
+- **Redirect detection แบบ hybrid** — เดิมตรวจแค่ HTTP 301/302 (`requests`)
+  ทำให้พลาด affiliate/scam page ที่ redirect ผ่าน JavaScript delayed
+  (`setTimeout` → `window.location.href`) หรือ `<meta refresh>` ตอนนี้ parse
+  แบบ static (regex) ก่อน แล้ว fallback ไปเปิดด้วย headless browser จริง
+  (Playwright) เฉพาะหน้าที่ดูน่าสงสัย (thin content + script-heavy) เพื่อจับ
+  multi-hop bounce chain (typo-domain → URL shortener → affiliate)
+- **Redirect-off-host เปลี่ยนจาก "บวกคะแนน" เป็น "ตัดออกจากผล"** — โดเมนที่
+  redirect ไป host อื่น (ไม่ใช่ตัวเอง/ไม่ใช่ official brand) หรือไปยัง
+  parking marketplace ไม่ถูกนำมาคิดคะแนนอีกต่อไป ตัดออกจากรายงานทั้งหมด
+- **429 (rate-limited) ได้ retry พร้อม backoff** ก่อนตัดสินว่าโดเมนเข้าไม่ได้
+  จริง (เคารพ `Retry-After` header ถ้ามี) กัน false-negative จากการ throttle
+  ชั่วคราว
+- **Form detection แม่นขึ้น** — เพิ่มสแกนหน้า root (`/`) เข้า login-path list
+  (เดิมข้ามหน้าแรกไปเลย), เปลี่ยนจากตรวจ `"<form"` แบบ raw substring (false
+  positive ได้จาก escaped text/comment) เป็น parse HTML จริงด้วย
+  BeautifulSoup, เพิ่ม headless-browser fallback สำหรับฟอร์ม login ที่ render
+  ด้วย JavaScript (SPA)
+- **Empty/dead lander ถูกตัดออก** — หน้าที่ fetch สำเร็จ (200) แต่ไม่มีเนื้อหา
+  ไม่มีฟอร์ม ไม่มี redirect ไม่ถูกนำมาคิดคะแนน
+- **Discovery ใช้ dnstwist แทน permutation ที่เขียนเอง** — ครอบคลุมกว่าเดิม
+  มาก (จากที่ generate ได้ราว 20 แบบต่อรอบแบบสุ่ม เป็นคัดจากรูปแบบทั้งหมด
+  เกือบ 1,900 แบบ) และ deterministic (รันซ้ำได้ candidate ชุดเดิมทุกครั้ง
+  ต่างจากเดิมที่สุ่มคนละชุด) ยังคง TLD variation และ keyword-combo ไว้ควบคู่
+
 ### v1.4
 - **Homoglyph detection แม่นขึ้น** — ตรวจเฉพาะ digit ที่อยู่ในตำแหน่ง substitution จริง (`g00gle`, `paypa1`) ไม่ flag hostname ปกติ (`mail1`, `account1`, `web1`)
 - **Weighted provider score** — `aggregate_provider_score()` รวม weight จาก 11 provider แทนแค่นับจำนวน hit ทำให้ VT detect 10 vendor = score สูงกว่า OTX pulse เบา
@@ -367,11 +418,16 @@ Phishing Detection/
 
 ## ⚠️ ข้อควรระวัง
 
-1. **API Rate Limits**: บาง provider มี rate limit (เช่น ip-api.com 45 req/min, IPQS 5,000/เดือนแบบฟรี) — โดเมนจำนวนมากอาจโดน throttle
+1. **API Rate Limits**: บาง provider มี rate limit (เช่น ip-api.com 45 req/min, IPQS 5,000/เดือนแบบฟรี) — โดเมนจำนวนมากอาจโดน throttle นอกจากนี้เป้าหมายเอง (affiliate/scam network) ก็ throttle IP ที่สแกนซ้ำหลายรอบได้เช่นกัน
 2. **False Positives/Negatives**: ระบบลดความเสี่ยงด้วย multi-source confirmation + liveness filter + parking-page detection แล้ว แต่ยังไม่มีตัวเลข accuracy/precision/recall ที่วัดจาก labeled dataset จริง — ควรตรวจผลลัพธ์ที่ label เป็น Suspicious/Phishing ด้วยคนอีกชั้นก่อนตัดสินใจ
 3. **WHOIS ใช้ไม่ได้กับบาง TLD**: เช่น `.co.th` (THNIC ปฏิเสธ raw socket WHOIS) — ระบบ fallback ไป RDAP (HTTPS) อัตโนมัติ
 4. **Legal Compliance**: ใช้เพื่อการป้องกันภัยคุกคามเท่านั้น ปฏิบัติตามกฎหมายที่เกี่ยวข้องกับการสแกนโดเมน/เว็บไซต์ของผู้อื่น
 5. **Network Access**: ต้องเข้าถึงอินเทอร์เน็ตตลอดการรัน (DNS, HTTP, provider API ทั้งหมด)
+6. **Redirect-off-host candidate ไม่ปรากฏในรายงาน (v1.5)**: โดเมนที่ redirect
+   ออกไป host อื่น (เช่น bounce ไปเว็บพนัน/affiliate) จะถูกตัดออกจากผลลัพธ์
+   ทั้งหมด ไม่ขึ้นเป็นแถวในรายงานเลย แม้จะเป็นสัญญาณ phishing ที่ชัดเจนก็ตาม
+   — เป็นการตัดสินใจของทีม ให้ตรวจ console log ระหว่างรัน (`⏭️ ตัดออก`)
+   หากต้องการเห็นรายการที่ถูกตัด
 
 ## 🤝 การมีส่วนร่วม
 
