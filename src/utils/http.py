@@ -57,6 +57,19 @@ def _limited_get(
                             content = content[:max_bytes]
                             break
 
+            # 429 is throttling, not a dead target — a single hit is often
+            # transient (scanner traffic tripped a rate limiter). Back off
+            # and retry before treating it as unreachable; only give up once
+            # retries are exhausted.
+            if resp.status_code == 429 and attempt <= retries:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    delay = min(float(retry_after), 5.0) if retry_after else 1.5 * attempt
+                except (TypeError, ValueError):
+                    delay = 1.5 * attempt
+                time.sleep(delay)
+                continue
+
             return content, resp, None, current_url
         except Exception as e:
             last_err = str(e)

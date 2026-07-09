@@ -117,70 +117,96 @@ class DomainDiscovery:
             '-legitimate', '-authentic', '-real', '-genuine', '-trusted'
         ]
 
-    def generate_typo_variations(self, domain: str, max_variations: int = 20) -> List[str]:
+    # dnstwist fuzzer names ordered by how commonly attackers actually
+    # register each class of typo (ASCII typos first — cheap to register and
+    # what victims mistype; IDN punycode homoglyphs last — huge in number).
+    _DNSTWIST_FUZZER_PRIORITY = [
+        "omission", "transposition", "repetition", "vowel-swap",
+        "replacement", "addition", "insertion", "bitsquatting",
+        "hyphenation", "plural", "various", "subdomain", "dictionary",
+        "homoglyph",
+    ]
+
+    def generate_typo_variations(self, domain: str, max_variations: int = 60) -> List[str]:
+        """Generate typosquat candidates via dnstwist's permutation engine.
+
+        dnstwist covers omission/transposition/bitsquatting/IDN-homoglyph
+        etc. far more systematically than the previous hand-rolled loops,
+        and iterating its output in a fixed priority order keeps runs
+        deterministic (the old set-slice returned an arbitrary 20 every
+        run). Keyword and TLD variants are appended separately — dnstwist
+        only produces those with external dictionary/TLD files.
         """
-        Generate typo squatting variations of a domain
-        """
-        variations = set()
         base_domain = domain.lower()
-        
-        # Extract domain parts
         ext = tldextract.extract(base_domain)
         domain_name = ext.domain
-        subdomain = ext.subdomain
         tld = ext.suffix
-        
-        # 1. Character substitution (homoglyphs)
-        for char, replacements in self.homoglyph_map.items():
-            if char in domain_name:
-                for replacement in replacements:
-                    new_domain = domain_name.replace(char, replacement, 1)
-                    if new_domain != domain_name:
-                        variations.add(f"{new_domain}.{tld}")
-        
-        # 2. Character deletion
-        for i in range(len(domain_name)):
-            if i > 0:  # Don't delete first character
-                new_domain = domain_name[:i] + domain_name[i+1:]
-                variations.add(f"{new_domain}.{tld}")
-        
-        # 3. Character insertion
-        for i in range(len(domain_name) + 1):
-            for char in 'abcdefghijklmnopqrstuvwxyz0123456789':
-                new_domain = domain_name[:i] + char + domain_name[i:]
-                variations.add(f"{new_domain}.{tld}")
-        
-        # 4. Character transposition
-        for i in range(len(domain_name) - 1):
-            new_domain = list(domain_name)
-            new_domain[i], new_domain[i+1] = new_domain[i+1], new_domain[i]
-            variations.add(f"{''.join(new_domain)}.{tld}")
-        
-        # 5. TLD variations
+
+        ordered: List[str] = []
+        seen = set()
+
+        def _add(candidate: str) -> None:
+            candidate = candidate.lower().strip(".")
+            if candidate and candidate != base_domain and candidate not in seen:
+                seen.add(candidate)
+                ordered.append(candidate)
+
+        try:
+            import dnstwist
+
+            fuzzer = dnstwist.Fuzzer(f"{domain_name}.{tld}")
+            fuzzer.generate()
+            by_fuzzer: Dict[str, List[str]] = {}
+            for perm in fuzzer.domains:
+                by_fuzzer.setdefault(perm["fuzzer"], []).append(perm["domain"])
+            for name in self._DNSTWIST_FUZZER_PRIORITY:
+                for cand in sorted(by_fuzzer.get(name, [])):
+                    _add(cand)
+        except Exception:
+            # dnstwist unavailable — fall back to basic transposition/deletion
+            for i in range(1, len(domain_name)):
+                _add(f"{domain_name[:i]}{domain_name[i+1:]}.{tld}")
+            for i in range(len(domain_name) - 1):
+                chars = list(domain_name)
+                chars[i], chars[i + 1] = chars[i + 1], chars[i]
+                _add(f"{''.join(chars)}.{tld}")
+
+        # dnstwist output alone can exceed the cap and starve the TLD/keyword
+        # groups below — reserve them fixed slots so every class is always
+        # represented in the final candidate list.
+        tld_quota = min(10, max_variations // 6)
+        keyword_quota = min(10, max_variations // 6)
+        ordered = ordered[: max_variations - tld_quota - keyword_quota]
+        seen = set(ordered)
+
+        # TLD variations (dnstwist needs an external TLD file for these)
+        tld_added = 0
         for new_tld in self.common_tlds:
+            if tld_added >= tld_quota:
+                break
             if new_tld != f".{tld}":
-                variations.add(f"{domain_name}.{new_tld[1:]}")
-        
-        # 6. Subdomain variations
-        if subdomain:
-            # Remove subdomain
-            variations.add(f"{domain_name}.{tld}")
-            # Add suspicious subdomains
-            for keyword in self.suspicious_keywords[:10]:  # Limit to avoid too many
-                variations.add(f"{keyword}.{domain_name}.{tld}")
-                variations.add(f"{keyword}-{domain_name}.{tld}")
-                variations.add(f"{domain_name}-{keyword}.{tld}")
-        
-        # 7. Add suspicious keywords
-        for keyword in self.suspicious_keywords[:5]:  # Limit to avoid too many
-            variations.add(f"{keyword}{domain_name}.{tld}")
-            variations.add(f"{domain_name}{keyword}.{tld}")
-            variations.add(f"{keyword}-{domain_name}.{tld}")
-            variations.add(f"{domain_name}-{keyword}.{tld}")
-        
-        # Convert to list and limit results
-        result = list(variations)[:max_variations]
-        return result
+                before = len(ordered)
+                _add(f"{domain_name}.{new_tld[1:]}")
+                tld_added += len(ordered) - before
+
+        # Suspicious-keyword combos (login-netflix.com, netflix-verify.com …)
+        kw_added = 0
+        for keyword in self.suspicious_keywords[:5]:
+            if kw_added >= keyword_quota:
+                break
+            for cand in (
+                f"{keyword}{domain_name}.{tld}",
+                f"{domain_name}{keyword}.{tld}",
+                f"{keyword}-{domain_name}.{tld}",
+                f"{domain_name}-{keyword}.{tld}",
+            ):
+                if kw_added >= keyword_quota:
+                    break
+                before = len(ordered)
+                _add(cand)
+                kw_added += len(ordered) - before
+
+        return ordered[:max_variations]
 
 
 

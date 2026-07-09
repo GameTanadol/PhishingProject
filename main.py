@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Set
 from dotenv import load_dotenv
@@ -29,6 +30,7 @@ from src.utils.login_scanner import scan_login_paths
 from src.utils.favicon import get_favicon_hash
 from src.utils.text import strip_html, tokenize_words, jaccard_similarity, extract_title, KEYWORD_RE
 from urllib.parse import urlparse
+from bs4 import BeautifulSoup
 import socket
 import ssl
 import contextlib
@@ -125,6 +127,96 @@ def _redirect_final_host(url: str, timeout: float = 6.0) -> Optional[str]:
         return None
 
 
+_META_REFRESH_RE = re.compile(
+    r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]*content=["\'][^;]*;\s*url=([^"\'>]+)',
+    re.IGNORECASE,
+)
+_JS_LOCATION_RE = re.compile(
+    r'(?:window\.)?location(?:\.href)?\s*(?:=|\.replace\(|\.assign\()\s*["\']([^"\']+)',
+    re.IGNORECASE,
+)
+
+
+def _static_redirect_target(html: str, base_url: str) -> Optional[str]:
+    """Parse client-side redirect target from meta-refresh / JS location writes.
+
+    Parking and affiliate pages rarely use HTTP 301/302 — they render a stub
+    page and bounce the visitor via <meta refresh> or `location.href =` JS,
+    which `requests` (HTTP-only) never sees. Cheap regex pass before paying
+    for a real browser.
+    """
+    if not html:
+        return None
+    from urllib.parse import urljoin
+
+    m = _META_REFRESH_RE.search(html)
+    if not m:
+        m = _JS_LOCATION_RE.search(html)
+    if not m:
+        return None
+    target = m.group(1).strip()
+    if not target:
+        return None
+    try:
+        resolved = urljoin(base_url, target)
+        return (urlparse(resolved).hostname or "").lower() or None
+    except Exception:
+        return None
+
+
+def _looks_suspicious_for_browser_check(html: str, cand_registrable: str) -> bool:
+    """Heuristic gate for the expensive Playwright fallback.
+
+    Only pay for a real browser when the static page looks like a stub
+    (parking/affiliate bounce) that static parsing failed to resolve: thin
+    body text relative to script content, or an explicit parked marker.
+    """
+    if not html:
+        return True  # empty fetch — worth a real browser look
+    text_lc = html.lower()
+    if _is_parked_domain(text_lc):
+        return True
+    script_count = text_lc.count("<script")
+    body_text_len = len(strip_html(html))
+    if script_count >= 3 and body_text_len < 500:
+        return True
+    # Near-empty body with any script at all — cloaking landers are often a
+    # single fingerprint/redirect script and nothing else (no visible text).
+    if script_count >= 1 and body_text_len < 100:
+        return True
+    return False
+
+
+def _browser_redirect_final_host(url: str, timeout_ms: int = 15000) -> Optional[str]:
+    """Render the page in headless Chromium and return the final hostname.
+
+    Fallback for JS-driven redirect chains (obfuscated bounce scripts,
+    multi-hop ad networks) that static regex parsing can't follow. Only
+    called for candidates that already look suspicious — real browser
+    launches are too slow to run on every candidate.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return None
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(
+                    user_agent="Mozilla/5.0 (compatible; PhishScan/1.2)"
+                )
+                page.goto(url, timeout=timeout_ms, wait_until="load")
+                # Give delayed JS redirects (setTimeout bounce) a window to fire.
+                page.wait_for_timeout(4000)
+                final_url = page.url
+            finally:
+                browser.close()
+        return (urlparse(final_url).hostname or "").lower() or None
+    except Exception:
+        return None
+
+
 def _tls_meta(domain: str, timeout: float = 5.0) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     try:
@@ -156,6 +248,11 @@ def _is_free_hosting(domain: str) -> bool:
     d = (domain or "").lower()
     return any(d.endswith(suf) for suf in FREE_HOSTING_SUFFIXES)
 
+
+PARKING_HOSTS = (
+    "godaddy.com", "sedo.com", "afternic.com", "dan.com",
+    "hugedomains.com", "bodis.com", "parkingcrew.net",
+)
 
 PARKED_DOMAIN_MARKERS = [
     "domain is parked",
@@ -192,6 +289,28 @@ def _hotlinks_official_assets(html: str, official_host: str) -> bool:
     host = official_host.lower()
     # Look for src/href referencing the official host
     return (f"//{host}/" in h) or (f"://{host}/" in h)
+
+
+def _parse_forms(html: str) -> Dict[str, bool]:
+    """Parse actual <form> elements instead of a raw '<form' substring match.
+
+    A raw substring hit fires on any literal text containing "<form" (e.g. a
+    code sample, a comment, an escaped string in inline JS) without an actual
+    form existing. Parsing distinguishes a real form from one that also
+    carries a password field, which is the stronger phishing signal.
+    """
+    result = {"has_form": False, "has_password_field": False}
+    if not html:
+        return result
+    try:
+        soup = BeautifulSoup(html, "lxml")
+    except Exception:
+        return result
+    forms = soup.find_all("form")
+    result["has_form"] = bool(forms)
+    if soup.find("input", {"type": "password"}):
+        result["has_password_field"] = True
+    return result
 
 
 def _whois_age_days(domain: str) -> Optional[int]:
@@ -776,11 +895,7 @@ def main():
         # parking page markers in the body or by a redirect to a known parking
         # host.
         text_lc_early = cand_text.lower()
-        parking_hosts = (
-            "godaddy.com", "sedo.com", "afternic.com", "dan.com",
-            "hugedomains.com", "bodis.com", "parkingcrew.net",
-        )
-        redirected_to_parking = any(h in text_lc_early for h in parking_hosts)
+        redirected_to_parking = any(h in text_lc_early for h in PARKING_HOSTS)
         if _is_parked_domain(text_lc_early) or redirected_to_parking:
             continue
 
@@ -834,6 +949,28 @@ def main():
             deeper_host = _redirect_final_host(cand_url)
             if deeper_host and deeper_host != (urlparse(cand_url).hostname or "").lower():
                 final_host = deeper_host
+
+        # cand_text is the body of whatever host the HTTP layer landed on
+        # (may already be a redirected host, e.g. a URL-shortener bounce
+        # page). That page can itself carry a client-side redirect to the
+        # *real* target (multi-hop: typo-domain -> shortener -> affiliate),
+        # so always check it for meta-refresh / JS location writes rather
+        # than only when the HTTP layer saw no movement at all.
+        cand_host_lc = (urlparse(cand_url).hostname or "").lower()
+        current_host_lc = final_host or cand_host_lc
+        static_target = _static_redirect_target(cand_text, fetch_final_url or cand_url)
+        if static_target and static_target != current_host_lc:
+            final_host = static_target
+        elif _looks_suspicious_for_browser_check(cand_text, cand_domain):
+            # Static parsing found nothing but the page still looks like a
+            # stub/bounce page — pay for a real browser render, starting
+            # from the original candidate URL so the browser follows the
+            # full chain itself.
+            print(f"      🌐 ตรวจสอบ redirect ด้วย browser จริง (สงสัยว่าเป็น JS redirect)...")
+            browser_host = _browser_redirect_final_host(cand_url)
+            if browser_host and browser_host != cand_host_lc:
+                final_host = browser_host
+
         final_registrable = _registrable(final_host) if final_host else ""
         cand_registrable = _registrable(cand_domain)
         official_reg = _registrable(official_domain)
@@ -842,8 +979,34 @@ def main():
             and final_registrable != cand_registrable
             and final_registrable != official_reg
         )
+        # Per operator decision: a candidate that redirects off to any other
+        # registrable domain (affiliate bounce, parking marketplace, ad
+        # network) is not serving brand-impersonating content itself — drop
+        # it from the report entirely instead of scoring it. Redirects to
+        # the official brand domain stay (off_host is False for those).
         if redirect_off_host:
-            print(f"      ⚠️ redirect ออกนอก host -> {final_host} (link cloaking)")
+            print(f"      ⏭️  redirect ออกนอก host -> {final_host} — ตัดออกจากผลลัพธ์")
+            continue
+
+        # Parking marketplace destination missed by the early body-marker
+        # check (e.g. an empty JS shell that bounces to afternic.com once
+        # rendered) — same-registrable redirects can still land here.
+        if final_host and any(ph in final_host for ph in PARKING_HOSTS):
+            print(f"      ⏭️  redirect ไป parking marketplace ({final_host}) — ข้าม")
+            continue
+
+        # Dead/empty lander: page fetched fine but renders no meaningful
+        # content — no visible text, no form, and no off-host redirect found
+        # by any layer. Nothing to phish with; skip instead of scoring an
+        # empty shell (cloaked fingerprint landers that refuse to redirect
+        # for automated visitors end up here).
+        if (
+            not redirect_off_host
+            and len(strip_html(cand_text)) < 40
+            and "<form" not in text_lc_early
+        ):
+            print(f"      ⏭️  หน้าว่างเปล่า (ไม่มีเนื้อหา/ฟอร์ม/redirect) — ข้าม")
+            continue
 
         # Providers for reputation
         print(f"    🔍 ตรวจสอบจาก security providers...")
@@ -855,12 +1018,20 @@ def main():
         # Heuristics
         heuristics_hits: List[str] = []
         text_lc = cand_text.lower()
-        has_form = "<form" in text_lc
+        parsed_forms = _parse_forms(cand_text)
+        has_form = parsed_forms["has_form"]
+        has_password_field = parsed_forms["has_password_field"]
         kw_matches: Set[str] = set()
         for m in set(x.lower() for x in KEYWORD_RE.findall(text_lc)):
             kw_matches.add(m)
         if has_form:
             heuristics_hits.append("form detected")
+        if has_password_field and not login_form_found:
+            # scan_login_paths already covers "/" — this catches cases where
+            # the fetched landing-page content differs from that probe
+            # (query strings, session-dependent rendering).
+            login_form_found = True
+            heuristics_hits.append("password field on landing page")
         for k in sorted(kw_matches):
             heuristics_hits.append(f"keyword:{k}")
 

@@ -16,8 +16,13 @@ from bs4 import BeautifulSoup
 from urllib.parse import urlparse
 import tldextract
 
+from .text import strip_html
+
 
 LOGIN_PATHS = [
+    # Root — many phishing pages put the credential form directly on the
+    # landing page instead of a dedicated login path.
+    "/",
     # Common
     "/login", "/signin", "/sign-in", "/log-in",
     "/account", "/accounts",
@@ -60,6 +65,44 @@ LOGIN_PATHS = [
     "/secure/login", "/safe/login",
     "/login/index.php",
 ]
+
+
+def _looks_like_js_app_shell(html: str) -> bool:
+    """Thin body + heavy script tags — likely a JS-rendered (SPA) page whose
+    real form only appears after the client-side app mounts."""
+    if not html:
+        return True
+    script_count = html.lower().count("<script")
+    body_text_len = len(strip_html(html))
+    return script_count >= 3 and body_text_len < 500
+
+
+def _browser_check_password_field(url: str, timeout_ms: int = 12000) -> bool:
+    """Render the page in headless Chromium and check for a rendered
+    password input. Fallback for SPA login forms that static requests can't
+    see (React/Vue apps that inject the form after mount). Only called for
+    the root path when static parsing looks like an empty app shell — too
+    slow to run on every one of the ~60 probed paths.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return False
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(
+                    user_agent="Mozilla/5.0 (compatible; PhishScan/1.2)"
+                )
+                page.goto(url, timeout=timeout_ms, wait_until="load")
+                page.wait_for_timeout(2000)
+                found = page.locator('input[type="password"]').count() > 0
+            finally:
+                browser.close()
+        return bool(found)
+    except Exception:
+        return False
 
 
 def scan_login_paths(url: str, timeout: float = 5.0) -> dict:
@@ -116,5 +159,12 @@ def scan_login_paths(url: str, timeout: float = 5.0) -> dict:
         if pwd_inputs:
             result["found"] = True
             result["paths_hit"].append(path)
+        elif path == "/" and _looks_like_js_app_shell(resp.text):
+            # Root path only: static HTML looks like an empty SPA shell —
+            # worth a real browser render to catch client-side-injected
+            # login forms that requests/BeautifulSoup can't see.
+            if _browser_check_password_field(resp.url):
+                result["found"] = True
+                result["paths_hit"].append("/ (rendered)")
 
     return result
