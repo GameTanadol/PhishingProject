@@ -112,10 +112,11 @@ def scan_login_paths(url: str, timeout: float = 5.0) -> dict:
         {
           "found": bool,            # any path had a password field
           "paths_hit": list[str],   # which paths had one
+          "urls_hit": list[str],    # full URLs of pages with a password field
           "total_scanned": int,     # paths that returned a usable response
         }
     """
-    result = {"found": False, "paths_hit": [], "total_scanned": 0}
+    result = {"found": False, "paths_hit": [], "urls_hit": [], "total_scanned": 0}
 
     try:
         ext = tldextract.extract(url)
@@ -159,6 +160,7 @@ def scan_login_paths(url: str, timeout: float = 5.0) -> dict:
         if pwd_inputs:
             result["found"] = True
             result["paths_hit"].append(path)
+            result["urls_hit"].append(resp.url)
         elif path == "/" and _looks_like_js_app_shell(resp.text):
             # Root path only: static HTML looks like an empty SPA shell —
             # worth a real browser render to catch client-side-injected
@@ -166,5 +168,6 @@ def scan_login_paths(url: str, timeout: float = 5.0) -> dict:
             if _browser_check_password_field(resp.url):
                 result["found"] = True
                 result["paths_hit"].append("/ (rendered)")
+                result["urls_hit"].append(resp.url)
 
     return result

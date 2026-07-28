@@ -918,7 +918,7 @@ def main():
         login_scan = scan_login_paths(cand_url)
         login_form_found = bool(login_scan.get("found", False))
         if login_form_found:
-            print(f"      ⚠️ พบ login form ที่: {', '.join(login_scan.get('paths_hit', []))}")
+            print(f"      ⚠️ พบ login form ที่: {', '.join(login_scan.get('urls_hit', []) or login_scan.get('paths_hit', []))}")
 
         # Favicon hash comparison: a byte-identical favicon means the candidate
         # copied the official brand's icon — strong clone signal.
@@ -1065,7 +1065,7 @@ def main():
         # Login form found via path scan
         if login_form_found:
             heuristics_hits.append(
-                f"login form found: {', '.join(login_scan.get('paths_hit', []))}"
+                f"login form found: {', '.join(login_scan.get('urls_hit', []) or login_scan.get('paths_hit', []))}"
             )
 
         # Favicon copied from official site
@@ -1259,6 +1259,11 @@ def main():
             
             # แสดงข้อมูลโดเมน
             print(f"   {emoji} {domain} (คะแนน: {score}, {label})")
+
+            # โชว์ลิงค์หน้ากรอกอีเมล/รหัสผ่าน ถ้าเจอ login form จริง
+            login_urls = (result.get("evidence", {}).get("login_scan", {}) or {}).get("urls_hit") or []
+            if login_urls:
+                print(f"      🔑 หน้ากรอกรหัสผ่าน: {', '.join(login_urls)}")
 
 
 if __name__ == "__main__":

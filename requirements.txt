@@ -9,3 +9,6 @@ mmh3
 dnspython
 playwright
 dnstwist
+Pillow
+geoip2
+ppdeep

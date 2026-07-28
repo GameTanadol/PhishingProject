@@ -3,7 +3,9 @@ Domain Discovery Module
 Advanced domain discovery and suspicious domain detection system
 """
 
+import os
 import re
+import sys
 import time
 import random
 import math
@@ -12,6 +14,7 @@ import dns.resolver
 from typing import List, Dict, Set, Optional, Tuple, Any
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
+from contextlib import redirect_stderr
 import tldextract
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -26,10 +29,12 @@ class DomainDiscovery:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         })
         
-        # Common TLDs for typo squatting
+        # Common TLDs for typo squatting (includes Thai ccTLDs — brands
+        # scanned here are frequently Thai-market targets)
         self.common_tlds = [
             '.com', '.net', '.org', '.info', '.biz', '.co', '.io', '.me',
-            '.tv', '.cc', '.tk', '.ml', '.ga', '.cf', '.top', '.xyz'
+            '.tv', '.cc', '.tk', '.ml', '.ga', '.cf', '.top', '.xyz',
+            '.co.th', '.in.th', '.ac.th', '.go.th', '.or.th', '.net.th', '.th'
         ]
         
         # Suspicious keywords commonly used in phishing
@@ -91,6 +96,7 @@ class DomainDiscovery:
         self.extended_tlds = [
             '.com', '.net', '.org', '.info', '.biz', '.co', '.io', '.me',
             '.tv', '.cc', '.tk', '.ml', '.ga', '.cf', '.top', '.xyz',
+            '.co.th', '.in.th', '.ac.th', '.go.th', '.or.th', '.net.th', '.th',
             '.online', '.site', '.website', '.store', '.shop', '.app',
             '.dev', '.tech', '.ai', '.cloud', '.host', '.space', '.world',
             '.global', '.international', '.services', '.solutions', '.systems',
@@ -152,7 +158,16 @@ class DomainDiscovery:
                 ordered.append(candidate)
 
         try:
-            import dnstwist
+            if "dnstwist" not in sys.modules:
+                # dnstwist prints one line straight to stderr per missing
+                # optional dependency (selenium/geoip/ssdeep/tlsh) at import
+                # time — none of those are used here (no screenshot/geoip/
+                # fuzzy-hash calls), so suppress the noise instead of
+                # installing native-compiled libraries for nothing.
+                with open(os.devnull, "w") as _devnull, redirect_stderr(_devnull):
+                    import dnstwist
+            else:
+                import dnstwist
 
             fuzzer = dnstwist.Fuzzer(f"{domain_name}.{tld}")
             fuzzer.generate()
@@ -598,7 +613,18 @@ class DomainDiscovery:
             registrable = domain
 
         try:
-            w = whois.whois(registrable)
+            # whois.whois() opens a raw socket to the registry's WHOIS server
+            # with no timeout of its own — some ccTLDs (.th in particular)
+            # have slow/unreliable WHOIS servers that can hang for minutes.
+            # Run it in a throwaway thread so a stuck lookup can't block the
+            # whole discovery pass; treat a timeout the same as "unavailable".
+            # shutdown(wait=False) on timeout: the hung thread is abandoned
+            # (still holding its stuck socket) instead of blocking here too.
+            whois_executor = ThreadPoolExecutor(max_workers=1)
+            try:
+                w = whois_executor.submit(whois.whois, registrable).result(timeout=8)
+            finally:
+                whois_executor.shutdown(wait=False)
 
             # creation_date may be a list, a datetime, or None
             creation = w.creation_date
