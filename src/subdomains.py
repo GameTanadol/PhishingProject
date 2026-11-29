@@ -1,39 +1,80 @@
+import ipaddress
+import re
 from typing import List, Set
+from urllib.parse import quote, urlparse
 
 from .utils.http import fetch_json
 
+_PRIORITY_PREFIXES = (
+    "login", "signin", "auth", "sso", "secure", "verify",
+    "ebanking", "ibanking", "banking", "online", "portal",
+    "account", "myaccount", "admin", "webmail", "mail", "app",
+    "kplus", "pay", "wallet", "kyc", "th",
+)
 
-def find_subdomains(domain: str) -> List[str]:
+_VALID_HOST_RE = re.compile(r"^[a-z0-9.-]+$")
+
+
+def _clean_domain(raw: str) -> str:
+    text = (raw or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        host = urlparse(text).hostname or ""
+    else:
+        host = text.split("/", 1)[0].split(":", 1)[0]
+    return host.strip(".")
+
+
+def find_subdomains(domain: str, limit: int = 30) -> List[str]:
     """Query crt.sh for subdomains of a registered domain.
 
-    Returns up to 30 subdomains (unique, no wildcards).
+    Filters strictly to subdomains of `domain`, excludes wildcards/unrelated
+    SAN entries, and prioritizes auth/login-related subdomains up to `limit`.
     """
-    # Quick guard: crt.sh is for domain names, not IPs
-    try:
-        import ipaddress
+    clean_dom = _clean_domain(domain)
+    if not clean_dom:
+        return []
 
-        ipaddress.ip_address(domain)
+    # crt.sh is for domain names, not IPs
+    try:
+        ipaddress.ip_address(clean_dom)
         return []
     except Exception:
         pass
 
-    url = f"https://crt.sh/?q=%25.{domain}&output=json"
-    data, status, err = fetch_json(url, timeout=15, max_bytes=2 * 1024 * 1024, retries=1)
-    if err or not isinstance(data, list):
-        return []
+    try:
+        url = f"https://crt.sh/?q=%25.{quote(clean_dom, safe='.')}&output=json"
+        data, status, err = fetch_json(
+            url, timeout=20, max_bytes=5 * 1024 * 1024, retries=1
+        )
+        if err or not isinstance(data, list):
+            return []
 
-    subs: Set[str] = set()
-    for entry in data:
-        name_val = entry.get("name_value") or ""
-        for host in str(name_val).split("\n"):
-            h = host.strip().lower()
-            if not h or h == domain:
+        suffix = f".{clean_dom}"
+        subs: Set[str] = set()
+
+        for entry in data:
+            if not isinstance(entry, dict):
                 continue
-            if h.startswith("*."):
-                h = h[2:]
-            if h and h != domain:
+            name_val = entry.get("name_value") or ""
+            for host in str(name_val).split("\n"):
+                h = host.strip().lower().lstrip("*.").rstrip(".")
+                if not h or h == clean_dom or not h.endswith(suffix):
+                    continue
+                if " " in h or not _VALID_HOST_RE.match(h):
+                    continue
                 subs.add(h)
 
-    # Return up to 30
-    return sorted(list(subs))[:30]
+        # ดัน subdomain กลุ่ม auth/login/banking ขึ้นก่อน แล้วค่อยเรียงตามตัวอักษร
+        def _sort_key(sub: str):
+            left = sub[: -len(suffix)]
+            is_priority = any(
+                left == p or left.startswith(f"{p}.") or left.startswith(f"{p}-")
+                for p in _PRIORITY_PREFIXES
+            )
+            return (0 if is_priority else 1, sub)
 
+        return sorted(subs, key=_sort_key)[:limit]
+    except Exception:
+        return []

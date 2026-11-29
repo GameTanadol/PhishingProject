@@ -1,60 +1,171 @@
-"""Favicon hashing for brand-clone detection.
-
-Phishing clones frequently copy the target brand's favicon verbatim. Hashing
-the favicon the same way Shodan/urlscan do (base64 of the raw bytes, then
-MurmurHash3 32-bit signed) lets us flag a candidate whose favicon is byte-for-
-byte identical to the official site's.
-
-Match is exact only: mmh3 of identical bytes is identical; a one-byte change
-produces a completely different hash. That is the point — an exact match means
-the file was copied, not merely similar.
-"""
+"""Favicon hashing for brand-clone detection."""
 
 import base64
-import re
-from typing import Optional
-from urllib.parse import urljoin, urlparse
+from typing import List, Optional, Set
+from urllib.parse import unquote_to_bytes, urljoin, urlparse
 
-import requests
 import mmh3
+import requests
+from bs4 import BeautifulSoup
+
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+}
+
+_MAX_FAVICON_BYTES = 2 * 1024 * 1024  # 2 MB safety cap
 
 
-_ICON_LINK_RE = re.compile(
-    r'<link[^>]+rel=["\'][^"\']*icon[^"\']*["\'][^>]*>', re.IGNORECASE
-)
-_HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
+def _ensure_scheme(url: str) -> str:
+    u = (url or "").strip()
+    if u and not u.startswith(("http://", "https://")):
+        return f"https://{u}"
+    return u
 
-_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PhishScan/1.2)"}
+
+def _shodan_mmh3(raw_bytes: bytes) -> int:
+    b64 = base64.encodebytes(raw_bytes)
+    return mmh3.hash(b64)
 
 
-def _favicon_url(page_url: str, html: str = "") -> str:
-    """Resolve the favicon URL from a page's <link rel="icon">, else /favicon.ico."""
+def _is_likely_html_or_text(content: bytes, content_type: str) -> bool:
+    ct = (content_type or "").lower()
+    if "image/" in ct or "icon" in ct:
+        return False
+    if any(bad in ct for bad in ("text/html", "application/json", "application/xhtml")):
+        return True
+    head = content[:256].lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html", b"<head", b"<body", b"{")):
+        return True
+    return False
+
+
+def _decode_data_uri(data_uri: str) -> Optional[bytes]:
+    try:
+        header, payload = data_uri.split(",", 1)
+        if ";base64" in header.lower():
+            return base64.b64decode(payload)
+        return unquote_to_bytes(payload)
+    except Exception:
+        return None
+
+
+def _favicon_candidates(page_url: str, html: str = "") -> List[str]:
+    base_url = _ensure_scheme(page_url)
+    primary: List[str] = []
+    secondary: List[str] = []
+
     if html:
-        m = _ICON_LINK_RE.search(html)
-        if m:
-            href = _HREF_RE.search(m.group(0))
-            if href:
-                return urljoin(page_url, href.group(1))
-    parsed = urlparse(page_url)
-    return f"{parsed.scheme or 'https'}://{parsed.netloc}/favicon.ico"
+        try:
+            soup = BeautifulSoup(html, "lxml")
+            for link in soup.find_all("link"):
+                rel_val = link.get("rel")
+                if isinstance(rel_val, list):
+                    rel_tokens = [str(r).lower() for r in rel_val]
+                elif isinstance(rel_val, str):
+                    rel_tokens = rel_val.lower().split()
+                else:
+                    continue
+
+                if not any("icon" in tok for tok in rel_tokens):
+                    continue
+
+                href = (link.get("href") or "").strip()
+                if not href:
+                    continue
+
+                resolved = (
+                    href if href.lower().startswith("data:") else urljoin(base_url, href)
+                )
+                if (
+                    "icon" in rel_tokens
+                    and "apple-touch-icon" not in rel_tokens
+                    and "mask-icon" not in rel_tokens
+                ):
+                    if resolved not in primary:
+                        primary.append(resolved)
+                else:
+                    if resolved not in secondary:
+                        secondary.append(resolved)
+        except Exception:
+            pass
+
+    candidates = primary + secondary
+
+    parsed = urlparse(base_url)
+    if parsed.netloc:
+        default_ico = f"{parsed.scheme or 'https'}://{parsed.netloc}/favicon.ico"
+        if default_ico not in candidates:
+            candidates.append(default_ico)
+
+    return candidates
+
+
+def _fetch_icon_bytes(fav_url: str, timeout: float) -> Optional[bytes]:
+    if fav_url.lower().startswith("data:"):
+        raw = _decode_data_uri(fav_url)
+        return raw if raw and len(raw) <= _MAX_FAVICON_BYTES else None
+
+    resp = requests.get(
+        fav_url,
+        timeout=timeout,
+        allow_redirects=True,
+        headers=_HEADERS,
+        stream=True,
+    )
+    if resp.status_code != 200:
+        return None
+
+    chunks = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=16384):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > _MAX_FAVICON_BYTES:
+            return None
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
+    if not content:
+        return None
+    if _is_likely_html_or_text(content, resp.headers.get("Content-Type", "")):
+        return None
+    return content
 
 
 def get_favicon_hash(url: str, html: str = "", timeout: float = 5.0) -> Optional[int]:
-    """Fetch a site's favicon and return its mmh3 hash (Shodan-style).
-
-    Returns None on any failure (no favicon, network error, empty body) — never
-    raises.
-    """
     try:
-        fav_url = _favicon_url(url, html)
-        resp = requests.get(
-            fav_url, timeout=timeout, allow_redirects=True, headers=_HEADERS
-        )
-        if resp.status_code != 200 or not resp.content:
-            return None
-        # Shodan-style: base64-encode the raw bytes (with newlines, as the
-        # python-requests/standard tooling produces) then mmh3 hash the text.
-        b64 = base64.encodebytes(resp.content)
-        return mmh3.hash(b64)
+        for fav_url in _favicon_candidates(url, html):
+            try:
+                raw = _fetch_icon_bytes(fav_url, timeout=timeout)
+                if raw:
+                    return _shodan_mmh3(raw)
+            except Exception:
+                continue
+        return None
     except Exception:
         return None
+
+
+def get_favicon_hashes(
+    url: str, html: str = "", timeout: float = 5.0, max_icons: int = 3
+) -> Set[int]:
+    hashes: Set[int] = set()
+    try:
+        for fav_url in _favicon_candidates(url, html):
+            if len(hashes) >= max_icons:
+                break
+            try:
+                raw = _fetch_icon_bytes(fav_url, timeout=timeout)
+                if raw:
+                    hashes.add(_shodan_mmh3(raw))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return hashes

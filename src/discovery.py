@@ -1,169 +1,247 @@
 """
 Domain Discovery Module
 Advanced domain discovery and suspicious domain detection system
+
+v1.7 = your latest discovery.py (Thai-market brands, ccTLD hyphen spoofing,
+ASCII digit homoglyphs, free-hosting spoofing, CT/URLScan/feed brand search,
+short-domain strategy, RDAP fallback) merged with:
+  * src/similarity.py  - evidence-based, offline look-alike matcher
+  * src/thai_brands.py - brand registry (config/brands_th.json) with official
+                         and affiliated domains, aliases and Thai-script names
 """
 
+import math
 import os
-import re
 import sys
 import time
-import random
-import math
-import requests
-import dns.resolver
-from typing import List, Dict, Set, Optional, Tuple, Any
-from urllib.parse import urlparse
-from datetime import datetime, timedelta
-from contextlib import redirect_stderr
-import tldextract
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import redirect_stderr
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
+
+import dns.resolver
+import requests
+
+from . import similarity as _sim
+from .thai_brands import get_registry
+from .utils.text import has_homoglyphs as context_has_homoglyphs
+
+
+FREE_HOSTING_BASES: Tuple[str, ...] = (
+    "web.app",
+    "firebaseapp.com",
+    "pages.dev",
+    "netlify.app",
+    "vercel.app",
+    "workers.dev",
+    "blogspot.com",
+    "github.io",
+)
+
+
+def _extract_registrable(domain_or_url: str) -> Tuple[str, str, str]:
+    """Return (domain_name, suffix, registrable_domain) lowercased.
+
+    Uses the offline public-suffix snapshot bundled with tldextract
+    (see similarity.py), so no suffix list is downloaded.
+    """
+    parts = _sim.split_domain((domain_or_url or "").strip().lower())
+    return parts["label"], parts["suffix"], parts["registrable"]
+
+
+def _is_official_or_subdomain(candidate: str, official_reg: str) -> bool:
+    c = (candidate or "").lower().strip(".")
+    o = (official_reg or "").lower().strip(".")
+    return bool(c and o and (c == o or c.endswith(f".{o}")))
+
+
+def _free_hosting_base(domain: str) -> Optional[str]:
+    """Return the free-hosting platform the domain lives on, if any."""
+    d = (domain or "").lower().strip(".")
+    for base in FREE_HOSTING_BASES:
+        if d == base or d.endswith(f".{base}"):
+            return base
+    return None
 
 
 class DomainDiscovery:
-    """Advanced domain discovery and analysis system"""
-    
+    """Advanced domain discovery and analysis system."""
+
     def __init__(self, offline_mode: bool = False):
-        self.offline_mode = offline_mode
+        # PHISH_OFFLINE=1 forces offline mode. In offline mode discovery does
+        # NOT call crt.sh, urlscan, feeds, RDAP, WHOIS or ip-api.com. DNS
+        # lookups of the generated candidates (and an HTTP probe of
+        # free-hosting candidates) still happen: that is how a candidate is
+        # confirmed to exist.
+        self.offline_mode = (
+            offline_mode or os.environ.get("PHISH_OFFLINE", "").strip() == "1"
+        )
+        self.registry = get_registry()
+        self.feed_status: Dict[str, str] = {}
         self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        })
-        
-        # Common TLDs for typo squatting (includes Thai ccTLDs — brands
-        # scanned here are frequently Thai-market targets)
+        self.session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7",
+            }
+        )
+
+        # เรียง TLD ที่มิจฉาชีพไทยและสากลจดจริงขึ้นต้น เพื่อไม่ให้โดน quota ตัดทิ้ง
         self.common_tlds = [
-            '.com', '.net', '.org', '.info', '.biz', '.co', '.io', '.me',
-            '.tv', '.cc', '.tk', '.ml', '.ga', '.cf', '.top', '.xyz',
-            '.co.th', '.in.th', '.ac.th', '.go.th', '.or.th', '.net.th', '.th'
-        ]
-        
-        # Suspicious keywords commonly used in phishing
-        self.suspicious_keywords = [
-            'login', 'secure', 'verify', 'account', 'bank', 'payment',
-            'update', 'confirm', 'validate', 'authenticate', 'signin',
-            'signup', 'register', 'recover', 'reset', 'unlock', 'support',
-            'help', 'service', 'portal', 'dashboard', 'admin', 'office',
-            'mail', 'email', 'webmail', 'client', 'customer', 'user'
-        ]
-        
-        # Character substitution patterns for homoglyphs
-        self.homoglyph_map = {
-            'a': ['@', '4', 'а', 'α', 'а'],  # Latin a, @, 4, Cyrillic а, Greek α
-            'e': ['3', 'е', 'ε', 'е'],       # Latin e, 3, Cyrillic е, Greek ε
-            'i': ['1', 'l', '|', 'і', 'ι', 'ι'],  # Latin i, 1, l, |, Cyrillic і, Greek ι
-            'o': ['0', 'о', 'ο', 'о'],       # Latin o, 0, Cyrillic о, Greek ο
-            's': ['5', '$', 'ѕ', 'ς', 'σ'],  # Latin s, 5, $, Cyrillic ѕ, Greek ς/σ
-            't': ['7', 'т', 'τ'],       # Latin t, 7, Cyrillic т, Greek τ
-            'b': ['6', 'ь', 'β'],       # Latin b, 6, Cyrillic ь, Greek β
-            'g': ['9', 'ɡ', 'γ'],       # Latin g, 9, Cyrillic ɡ, Greek γ
-            'l': ['1', '|', 'l', 'ι'],  # Latin l, 1, |, Greek ι
-            'm': ['rn', 'м', 'μ'],      # Latin m, rn, Cyrillic м, Greek μ
-            'n': ['и', 'η'],            # Latin n, Cyrillic и, Greek η
-            'p': ['р', 'ρ'],            # Latin p, Cyrillic р, Greek ρ
-            'c': ['с', 'ς'],            # Latin c, Cyrillic с, Greek ς
-            'x': ['х', 'χ'],            # Latin x, Cyrillic х, Greek χ
-            'y': ['у', 'υ'],            # Latin y, Cyrillic у, Greek υ
-            'u': ['μ', 'υ'],            # Latin u, Greek μ/υ
-            'w': ['ω', 'ш'],            # Latin w, Greek ω, Cyrillic ш
-            'v': ['ν', 'υ'],            # Latin v, Greek ν/υ
-            'h': ['η', 'н'],            # Latin h, Greek η, Cyrillic н
-            'k': ['κ', 'к'],            # Latin k, Greek κ, Cyrillic к
-            'z': ['ζ', 'з'],            # Latin z, Greek ζ, Cyrillic з
-            'f': ['φ', 'ф'],            # Latin f, Greek φ, Cyrillic ф
-            'd': ['δ', 'д'],            # Latin d, Greek δ, Cyrillic д
-            'r': ['ρ', 'р'],            # Latin r, Greek ρ, Cyrillic р
-            'j': ['ι', 'ј'],            # Latin j, Greek ι, Cyrillic ј
-            'q': ['φ', 'ч'],            # Latin q, Greek φ, Cyrillic ч
-        }
-        
-        # Extended suspicious keywords
-        self.suspicious_keywords = [
-            'login', 'secure', 'verify', 'account', 'bank', 'payment',
-            'update', 'confirm', 'validate', 'authenticate', 'signin',
-            'signup', 'register', 'recover', 'reset', 'unlock', 'support',
-            'help', 'service', 'portal', 'dashboard', 'admin', 'office',
-            'mail', 'email', 'webmail', 'client', 'customer', 'user',
-            'security', 'protection', 'safety', 'trust', 'official',
-            'legitimate', 'authorized', 'certified', 'verified', 'safe',
-            'urgent', 'important', 'critical', 'immediate', 'action',
-            'required', 'mandatory', 'compulsory', 'necessary', 'essential',
-            'suspended', 'blocked', 'locked', 'disabled', 'expired',
-            'violation', 'breach', 'compromise', 'threat', 'alert',
-            'warning', 'notice', 'notification', 'message', 'communication'
-        ]
-        
-        # Additional TLDs for more comprehensive coverage
-        self.extended_tlds = [
-            '.com', '.net', '.org', '.info', '.biz', '.co', '.io', '.me',
-            '.tv', '.cc', '.tk', '.ml', '.ga', '.cf', '.top', '.xyz',
-            '.co.th', '.in.th', '.ac.th', '.go.th', '.or.th', '.net.th', '.th',
-            '.online', '.site', '.website', '.store', '.shop', '.app',
-            '.dev', '.tech', '.ai', '.cloud', '.host', '.space', '.world',
-            '.global', '.international', '.services', '.solutions', '.systems',
-            '.network', '.digital', '.online', '.web', '.internet', '.cyber',
-            '.secure', '.safe', '.trust', '.official', '.legit', '.real',
-            '.authentic', '.verified', '.certified', '.authorized', '.approved'
-        ]
-        
-        # Social media platforms for cross-reference
-        self.social_platforms = [
-            'facebook.com', 'twitter.com', 'instagram.com', 'linkedin.com',
-            'youtube.com', 'tiktok.com', 'snapchat.com', 'pinterest.com',
-            'reddit.com', 'discord.com', 'telegram.org', 'whatsapp.com',
-            'wechat.com', 'line.me', 'vk.com', 'ok.ru'
-        ]
-        
-        # Common phishing patterns
-        self.phishing_patterns = [
-            'support-', 'help-', 'service-', 'customer-', 'client-',
-            'secure-', 'safe-', 'protected-', 'verified-', 'official-',
-            'legitimate-', 'authentic-', 'real-', 'genuine-', 'trusted-',
-            '-support', '-help', '-service', '-customer', '-client',
-            '-secure', '-safe', '-protected', '-verified', '-official',
-            '-legitimate', '-authentic', '-real', '-genuine', '-trusted'
+            ".com", ".co.th", ".th", ".in.th", ".net", ".org",
+            ".top", ".xyz", ".vip", ".shop", ".online", ".site",
+            ".cc", ".co", ".info", ".app", ".io", ".me", ".biz",
+            ".or.th", ".go.th", ".ac.th", ".net.th",
+            ".tv", ".tk", ".ml", ".ga", ".cf",
         ]
 
-    # dnstwist fuzzer names ordered by how commonly attackers actually
-    # register each class of typo (ASCII typos first — cheap to register and
-    # what victims mistype; IDN punycode homoglyphs last — huge in number).
+        # คำผสมยอดฮิตทั้งไทยและสากล
+        self.suspicious_keywords = [
+            "th", "thai", "thailand", "login", "verify", "secure",
+            "official", "online", "support", "service", "app", "pay",
+            "account", "bank", "banking", "update", "confirm", "kyc",
+            "otp", "claim", "refund", "vip", "signin", "portal",
+            "help", "client", "customer", "member", "web", "mobile",
+            "payment", "validate", "authenticate", "signup", "register",
+            "recover", "reset", "unlock", "dashboard", "admin", "office",
+            "mail", "email", "webmail", "user", "security", "safe",
+            "trust", "verified", "urgent", "alert", "suspended", "locked",
+        ]
+
+        self.extended_tlds = [
+            ".com", ".co.th", ".th", ".in.th", ".net", ".org",
+            ".top", ".xyz", ".vip", ".shop", ".online", ".site",
+            ".cc", ".co", ".info", ".app", ".io", ".me", ".biz",
+            ".icu", ".club", ".live", ".store", ".click", ".link",
+            ".website", ".cloud", ".digital", ".services", ".support",
+            ".or.th", ".go.th", ".ac.th", ".net.th",
+            ".tv", ".tk", ".ml", ".ga", ".cf",
+        ]
+
+        self.social_platforms = [
+            "facebook.com", "twitter.com", "instagram.com", "linkedin.com",
+            "youtube.com", "tiktok.com", "line.me", "telegram.org",
+        ]
+
+        self.phishing_patterns = [
+            "th-", "thai-", "login-", "verify-", "secure-", "official-",
+            "support-", "service-", "online-", "app-", "my-", "e-",
+            "-th", "-thai", "-thailand", "-login", "-verify", "-secure",
+            "-official", "-support", "-service", "-online", "-app",
+            "-vip", "-pay", "-bank", "-help", "-kyc",
+        ]
+
     _DNSTWIST_FUZZER_PRIORITY = [
-        "omission", "transposition", "repetition", "vowel-swap",
-        "replacement", "addition", "insertion", "bitsquatting",
+        "homoglyph", "replacement", "insertion", "omission", "transposition",
+        "repetition", "vowel-swap", "addition", "bitsquatting",
         "hyphenation", "plural", "various", "subdomain", "dictionary",
-        "homoglyph",
     ]
 
-    def generate_typo_variations(self, domain: str, max_variations: int = 60) -> List[str]:
-        """Generate typosquat candidates via dnstwist's permutation engine.
+    # ------------------------------------------------------------------
+    # Brand helpers (aliases now come from config/brands_th.json)
+    # ------------------------------------------------------------------
+    def _get_brand_aliases(self, domain: str) -> List[str]:
+        """Aliases/abbreviations for the brand behind ``domain`` (config order)."""
+        stem = _extract_registrable(domain)[0]
+        profile = self.registry.profile_for(domain)
+        return [a for a in profile["aliases"] if a and a != stem]
 
-        dnstwist covers omission/transposition/bitsquatting/IDN-homoglyph
-        etc. far more systematically than the previous hand-rolled loops,
-        and iterating its output in a fixed priority order keeps runs
-        deterministic (the old set-slice returned an arbitrary 20 every
-        run). Keyword and TLD variants are appended separately — dnstwist
-        only produces those with external dictionary/TLD files.
-        """
-        base_domain = domain.lower()
-        ext = tldextract.extract(base_domain)
-        domain_name = ext.domain
-        tld = ext.suffix
+    def _mentions_brand(self, target_domain: str, domain: str) -> bool:
+        """True when the domain's labels contain the brand or an alias (look-alike aware)."""
+        profile = self.registry.profile_for(target_domain)
+        parts = _sim.split_domain(domain)
+        skel = _sim.skeleton(parts["subdomain"].replace(".", "") + parts["label"])
+        return any(len(a) >= 3 and _sim.skeleton(a) in skel for a in profile["aliases"])
 
+    # ------------------------------------------------------------------
+    # Candidate generation
+    # ------------------------------------------------------------------
+    def _generate_ascii_homoglyphs(
+        self, domain_name: str, tld: str, max_items: int = 16
+    ) -> List[str]:
+        """Generate deterministic ASCII digit/visual homoglyphs (e.g. netflix -> netfl1x)."""
+        single_swaps = {
+            "i": ("1", "l"),
+            "l": ("1", "i"),
+            "o": ("0",),
+            "e": ("3",),
+            "s": ("5",),
+            "a": ("4",),
+            "g": ("9",),
+        }
+        multi_swaps = (("m", "rn"), ("rn", "m"), ("w", "vv"), ("vv", "w"))
+
+        out: List[str] = []
+        seen: Set[str] = set()
+        tlds = [tld] if tld == "com" else [tld, "com"]
+
+        def _push(stem: str) -> None:
+            if not stem or stem == domain_name:
+                return
+            for t in tlds:
+                cand = f"{stem}.{t}".lower()
+                if cand not in seen:
+                    seen.add(cand)
+                    out.append(cand)
+
+        for idx, ch in enumerate(domain_name):
+            for rep in single_swaps.get(ch, ()):
+                _push(domain_name[:idx] + rep + domain_name[idx + 1:])
+                if len(out) >= max_items:
+                    return out[:max_items]
+
+        for old, new in multi_swaps:
+            if old in domain_name:
+                _push(domain_name.replace(old, new, 1))
+                if len(out) >= max_items:
+                    return out[:max_items]
+
+        return out[:max_items]
+
+    def generate_typo_variations(
+        self, domain: str, max_variations: int = 160
+    ) -> List[str]:
+        """Typosquats, ASCII digit homoglyphs, TLD swaps, Thai hyphen-TLD spoofs, keyword combos, aliases."""
+        domain_name, tld, base_domain = _extract_registrable(domain)
+        if not domain_name or not tld:
+            return []
+
+        is_short = len(domain_name) <= 4
         ordered: List[str] = []
-        seen = set()
+        seen: Set[str] = set()
 
         def _add(candidate: str) -> None:
             candidate = candidate.lower().strip(".")
-            if candidate and candidate != base_domain and candidate not in seen:
+            if (
+                candidate
+                and not _is_official_or_subdomain(candidate, base_domain)
+                and candidate not in seen
+            ):
                 seen.add(candidate)
                 ordered.append(candidate)
 
+        homoglyph_quota = 16
+        if is_short:
+            tld_quota, keyword_quota, alias_quota, hyphen_tld_quota = 14, 24, 16, 12
+        else:
+            tld_quota, keyword_quota, alias_quota, hyphen_tld_quota = 16, 18, 14, 8
+
+        typo_cap = max(
+            10,
+            max_variations - homoglyph_quota - tld_quota
+            - keyword_quota - alias_quota - hyphen_tld_quota,
+        )
+
+        # 1. Typos. dnstwist results are taken round-robin across fuzzers so a
+        #    long name does not spend the whole quota on omissions/transpositions.
+        typo_pool: List[str] = []
         try:
             if "dnstwist" not in sys.modules:
-                # dnstwist prints one line straight to stderr per missing
-                # optional dependency (selenium/geoip/ssdeep/tlsh) at import
-                # time — none of those are used here (no screenshot/geoip/
-                # fuzzy-hash calls), so suppress the noise instead of
-                # installing native-compiled libraries for nothing.
                 with open(os.devnull, "w") as _devnull, redirect_stderr(_devnull):
                     import dnstwist
             else:
@@ -174,27 +252,26 @@ class DomainDiscovery:
             by_fuzzer: Dict[str, List[str]] = {}
             for perm in fuzzer.domains:
                 by_fuzzer.setdefault(perm["fuzzer"], []).append(perm["domain"])
-            for name in self._DNSTWIST_FUZZER_PRIORITY:
-                for cand in sorted(by_fuzzer.get(name, [])):
-                    _add(cand)
+            pools = [sorted(by_fuzzer.get(n, [])) for n in self._DNSTWIST_FUZZER_PRIORITY]
+            depth = max((len(p) for p in pools), default=0)
+            for i in range(depth):
+                for pool in pools:
+                    if i < len(pool):
+                        typo_pool.append(pool[i])
         except Exception:
-            # dnstwist unavailable — fall back to basic transposition/deletion
-            for i in range(1, len(domain_name)):
-                _add(f"{domain_name[:i]}{domain_name[i+1:]}.{tld}")
-            for i in range(len(domain_name) - 1):
-                chars = list(domain_name)
-                chars[i], chars[i + 1] = chars[i + 1], chars[i]
-                _add(f"{''.join(chars)}.{tld}")
+            # dnstwist unavailable: use the built-in single-edit fuzzer
+            typo_pool = [f"{v}.{tld}" for v in _sim.fuzz_alias(domain_name)]
 
-        # dnstwist output alone can exceed the cap and starve the TLD/keyword
-        # groups below — reserve them fixed slots so every class is always
-        # represented in the final candidate list.
-        tld_quota = min(10, max_variations // 6)
-        keyword_quota = min(10, max_variations // 6)
-        ordered = ordered[: max_variations - tld_quota - keyword_quota]
-        seen = set(ordered)
+        for cand in typo_pool:
+            if len(ordered) >= typo_cap:
+                break
+            _add(cand)
 
-        # TLD variations (dnstwist needs an external TLD file for these)
+        # 2. ASCII digit/visual homoglyphs (netfl1x, kasik0rn, sh0pee always tested)
+        for cand in self._generate_ascii_homoglyphs(domain_name, tld, homoglyph_quota):
+            _add(cand)
+
+        # 3. TLD variations (.co.th, .th, .in.th, .top, .xyz, .vip first)
         tld_added = 0
         for new_tld in self.common_tlds:
             if tld_added >= tld_quota:
@@ -204,1042 +281,1182 @@ class DomainDiscovery:
                 _add(f"{domain_name}.{new_tld[1:]}")
                 tld_added += len(ordered) - before
 
-        # Suspicious-keyword combos (login-netflix.com, netflix-verify.com …)
+        # 4. Thai ccTLD hyphen-spoofing (shopee-co-th.com, psu-ac-th.top)
+        hyphen_added = 0
+        tld_slug = tld.replace(".", "-")
+        if "." in tld or tld == "th":
+            for spoof_tld in ("com", "net", "org", "top", "xyz", "vip", "online", "site"):
+                if hyphen_added >= hyphen_tld_quota:
+                    break
+                for cand in (
+                    f"{domain_name}-{tld_slug}.{spoof_tld}",
+                    f"{domain_name}.{tld_slug}.{spoof_tld}",
+                ):
+                    if hyphen_added >= hyphen_tld_quota:
+                        break
+                    before = len(ordered)
+                    _add(cand)
+                    hyphen_added += len(ordered) - before
+
+        # 5. Keyword combos
+        combo_tlds = [tld] if tld == "com" else [tld, "com", "top", "xyz"]
         kw_added = 0
-        for keyword in self.suspicious_keywords[:5]:
+        for keyword in self.suspicious_keywords[:10]:
             if kw_added >= keyword_quota:
                 break
+            for ctld in combo_tlds[:2]:
+                for cand in (
+                    f"{domain_name}-{keyword}.{ctld}",
+                    f"{keyword}-{domain_name}.{ctld}",
+                    f"{domain_name}{keyword}.{ctld}",
+                    f"{keyword}{domain_name}.{ctld}",
+                ):
+                    if kw_added >= keyword_quota:
+                        break
+                    before = len(ordered)
+                    _add(cand)
+                    kw_added += len(ordered) - before
+
+        # 6. Thai brand aliases
+        alias_added = 0
+        for alias in self._get_brand_aliases(domain):
+            if alias_added >= alias_quota:
+                break
             for cand in (
-                f"{keyword}{domain_name}.{tld}",
-                f"{domain_name}{keyword}.{tld}",
-                f"{keyword}-{domain_name}.{tld}",
-                f"{domain_name}-{keyword}.{tld}",
+                f"{alias}.com",
+                f"{alias}.co.th",
+                f"{alias}-th.com",
+                f"{alias}-login.com",
+                f"{alias}-verify.com",
+                f"{alias}-online.com",
+                f"{alias}.top",
+                f"{alias}.vip",
             ):
-                if kw_added >= keyword_quota:
+                if alias_added >= alias_quota:
                     break
                 before = len(ordered)
                 _add(cand)
-                kw_added += len(ordered) - before
+                alias_added += len(ordered) - before
 
         return ordered[:max_variations]
 
+    def generate_thai_brand_domains(self, domain: str, max_domains: int = 0) -> List[str]:
+        """Alias x keyword x TLD x typo candidates from the local brand registry."""
+        # THAI_MAX_CANDIDATES lowers/raises the cap (each candidate costs DNS lookups).
+        max_domains = max_domains or int(os.environ.get("THAI_MAX_CANDIDATES", "300") or 300)
+        try:
+            return self.registry.generate_candidates(domain, max_candidates=max_domains)
+        except Exception:
+            return []
 
+    def generate_free_hosting_domains(
+        self, domain: str, max_domains: int = 64
+    ) -> List[str]:
+        """Free-hosting subdomain spoofs (Firebase, Cloudflare Pages, Netlify, Vercel, ...).
 
-    def search_certificate_transparency(self, domain: str, days_back: int = 30) -> List[Dict]:
+        Ordered so a truncated list still covers every stem (brand name, ccTLD
+        slug, aliases) on every platform: bare names first, then "-login".
         """
-        Search for domains using Certificate Transparency logs via crt.sh
+        domain_name, tld, base_domain = _extract_registrable(domain)
+        if not domain_name:
+            return []
+
+        stems = [domain_name]
+        if "." in tld:
+            stems.append(f"{domain_name}-{tld.replace('.', '-')}")
+        for alias in self._get_brand_aliases(domain)[:2]:
+            if alias not in stems:
+                stems.append(alias)
+
+        variations: List[str] = []
+        seen: Set[str] = set()
+
+        for form in ("{s}", "{s}-login", "{s}-verify"):
+            for stem in stems:
+                for host in FREE_HOSTING_BASES:
+                    c = f"{form.format(s=stem)}.{host}".lower()
+                    if c not in seen and not _is_official_or_subdomain(c, base_domain):
+                        seen.add(c)
+                        variations.append(c)
+                        if len(variations) >= max_domains:
+                            return variations
+        return variations
+
+    # ------------------------------------------------------------------
+    # External / cached sources
+    # ------------------------------------------------------------------
+    def search_phishing_feeds(self, domain: str, limit: int = 20) -> List[Dict]:
+        """Search cached OpenPhish & PhishStats feeds for hosts matching the brand or aliases.
+
+        Never fails silently: ``self.feed_status`` records for each feed whether
+        it was usable, so a missing helper function shows up in the results.
         """
-        max_retries = 3
-        retry_delay = 2
-        
-        for attempt in range(max_retries):
-            try:
-                # Search crt.sh for certificates with longer timeout
-                url = f"https://crt.sh/?q={domain}&output=json"
-                response = self.session.get(url, timeout=30)  # Increased timeout
-                
-                if response.status_code == 200:
+        domain_name, _, official_reg = _extract_registrable(domain)
+        self.feed_status = {}
+        if not domain_name:
+            return []
+
+        terms = [t for t in ([domain_name] + self._get_brand_aliases(domain)) if len(t) >= 4]
+        if not terms:
+            self.feed_status = {"openphish": "skipped (brand name too short)", "phishstats": "skipped (brand name too short)"}
+            return []
+
+        found: Dict[str, Dict[str, Any]] = {}
+
+        def _consume(source: str, host_map: Dict[str, Any], sample_of) -> None:
+            for host, entries in host_map.items():
+                if len(found) >= limit:
+                    return
+                if _is_official_or_subdomain(host, official_reg):
+                    continue
+                matched = next((t for t in terms if t in host), None)
+                if matched and host not in found:
+                    found[host] = {
+                        "domain": host,
+                        "source": source,
+                        "matched_term": matched,
+                        "sample_url": sample_of(entries),
+                        "discovered_at": datetime.now().isoformat(),
+                    }
+
+        try:
+            from .providers.openphish import _load_feed  # type: ignore
+
+            cache, err = _load_feed()
+            if err or not isinstance(cache, dict):
+                self.feed_status["openphish"] = f"unavailable ({err or 'unexpected data'})"
+            else:
+                _consume(
+                    "openphish_feed",
+                    cache.get("host_map") or {},
+                    lambda urls: (urls[0] if urls else ""),
+                )
+                self.feed_status["openphish"] = "ok"
+        except Exception as e:
+            self.feed_status["openphish"] = f"unavailable ({type(e).__name__}: {e})"
+
+        try:
+            from .providers.phishstats import _load_csv_fallback  # type: ignore
+
+            by_host, err = _load_csv_fallback()
+            if err or not isinstance(by_host, dict):
+                self.feed_status["phishstats"] = f"unavailable ({err or 'unexpected data'})"
+            else:
+                _consume(
+                    "phishstats_feed",
+                    by_host,
+                    lambda entries: (entries[0].get("url", "") if entries else ""),
+                )
+                self.feed_status["phishstats"] = "ok"
+        except Exception as e:
+            self.feed_status["phishstats"] = f"unavailable ({type(e).__name__}: {e})"
+
+        return list(found.values())[:limit]
+
+    def search_certificate_transparency(
+        self, domain: str, days_back: int = 30
+    ) -> List[Dict]:
+        """Search Certificate Transparency logs (crt.sh) by brand stem + Thai aliases."""
+        domain_name, _, official_reg = _extract_registrable(domain)
+        if not domain_name:
+            return []
+
+        # '%psu%' matches thousands of unrelated names: short stems are searched
+        # through their (longer) aliases only.
+        search_terms = [domain_name] if len(domain_name) >= 4 else []
+        for alias in self._get_brand_aliases(domain):
+            if len(alias) >= 4 and alias not in search_terms and len(search_terms) < 3:
+                search_terms.append(alias)
+        if not search_terms:
+            search_terms = [f"{domain_name}-"]
+
+        found_map: Dict[str, Dict[str, Any]] = {}
+
+        for term in search_terms:
+            retry_delay = 2
+            for attempt in range(2):
+                try:
+                    q = quote(f"%{term}%", safe="")
+                    url = f"https://crt.sh/?q={q}&output=json"
+                    response = self.session.get(url, timeout=25)
+                    if response.status_code != 200:
+                        if attempt == 0:
+                            time.sleep(retry_delay)
+                            retry_delay *= 2
+                        continue
+
                     certificates = response.json()
-                    domains = set()
-                    
-                    for cert in certificates:
-                        # Extract domains from certificate
-                        name_value = cert.get('name_value', '')
-                        if name_value:
-                            # Split by newlines and clean up
-                            cert_domains = [d.strip().lower() for d in name_value.split('\n')]
-                            domains.update(cert_domains)
-                    
-                    # Filter and format results
-                    results = []
-                    for d in domains:
-                        if domain.lower() in d and d != domain.lower():
-                            results.append({
-                                'domain': d,
-                                'source': 'certificate_transparency',
-                                'discovered_at': datetime.now().isoformat(),
-                                'cert_id': cert.get('id'),
-                                'issuer': cert.get('issuer_name', 'Unknown')
-                            })
-                    
-                    return results[:10]  # Limit results
-                else:
-                    pass
-                    
-            except requests.exceptions.Timeout:
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                    retry_delay *= 2  # Exponential backoff
-                continue
-            except requests.exceptions.RequestException as e:
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                continue
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                continue
-        
-        return []
+                    if not isinstance(certificates, list):
+                        break
+
+                    for cert in certificates[:300]:
+                        if not isinstance(cert, dict):
+                            continue
+                        name_value = cert.get("name_value") or ""
+                        if not name_value:
+                            continue
+                        cert_id = cert.get("id")
+                        issuer = cert.get("issuer_name", "Unknown")
+
+                        for raw_d in name_value.split("\n"):
+                            d = raw_d.strip().lower().lstrip("*.")
+                            if not d or " " in d or "." not in d:
+                                continue
+                            if _is_official_or_subdomain(d, official_reg):
+                                continue
+                            if term.rstrip("-") not in d:
+                                continue
+                            if d not in found_map:
+                                found_map[d] = {
+                                    "domain": d,
+                                    "source": "certificate_transparency",
+                                    "matched_term": term,
+                                    "discovered_at": datetime.now().isoformat(),
+                                    "cert_id": cert_id,
+                                    "issuer": issuer,
+                                }
+                    break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(retry_delay)
+                        retry_delay *= 2
+                    continue
+
+        return list(found_map.values())[:25]
 
     def search_urlscan(self, domain: str, limit: int = 20) -> List[Dict]:
-        """
-        Search URLScan.io for related domains and suspicious activity
-        """
-        max_retries = 3
+        """Search URLScan.io for third-party lookalike domains matching the brand stem."""
+        domain_name, _, official_reg = _extract_registrable(domain)
+        if not domain_name:
+            return []
+
+        query = f"page.domain:*{domain_name}* AND NOT page.domain:{official_reg}"
         retry_delay = 2
-        
-        for attempt in range(max_retries):
+
+        for attempt in range(3):
             try:
-                # Search URLScan API with longer timeout
-                url = f"https://urlscan.io/api/v1/search/?q=domain:{domain}"
-                response = self.session.get(url, timeout=30)  # Increased timeout
-                
+                url = f"https://urlscan.io/api/v1/search/?q={quote(query)}&size={limit}"
+                response = self.session.get(url, timeout=25)
                 if response.status_code == 200:
                     data = response.json()
                     results = []
-                    
-                    for result in data.get('results', [])[:limit]:
-                        task = result.get('task', {})
-                        page = result.get('page', {})
-                        
-                        if task and page:
-                            results.append({
-                                'domain': page.get('domain', ''),
-                                'url': task.get('url', ''),
-                                'source': 'urlscan',
-                                'discovered_at': datetime.now().isoformat(),
-                                'title': page.get('title', ''),
-                                'ip': page.get('ip', ''),
-                                'country': page.get('country', ''),
-                                'server': page.get('server', ''),
-                                'malicious': result.get('verdicts', {}).get('malicious', False)
-                            })
-                    
+                    seen_domains: Set[str] = set()
+
+                    for entry in data.get("results", [])[:limit]:
+                        task = entry.get("task") or {}
+                        page = entry.get("page") or {}
+                        cand_dom = str(page.get("domain") or "").strip().lower()
+                        if not cand_dom or _is_official_or_subdomain(cand_dom, official_reg):
+                            continue
+                        if cand_dom in seen_domains:
+                            continue
+                        seen_domains.add(cand_dom)
+
+                        verdicts = entry.get("verdicts") or {}
+                        overall = verdicts.get("overall") if isinstance(verdicts, dict) else {}
+                        is_mal = bool(
+                            (overall or {}).get("malicious", False)
+                            or verdicts.get("malicious", False)
+                        )
+                        results.append(
+                            {
+                                "domain": cand_dom,
+                                "url": task.get("url", ""),
+                                "source": "urlscan",
+                                "discovered_at": datetime.now().isoformat(),
+                                "title": page.get("title", ""),
+                                "ip": page.get("ip", ""),
+                                "country": page.get("country", ""),
+                                "server": page.get("server", ""),
+                                "malicious": is_mal,
+                            }
+                        )
                     return results
-                else:
-                    pass
-                    
-            except requests.exceptions.Timeout:
-                if attempt < max_retries - 1:
+                # 429 / 4xx / 5xx: back off instead of re-asking immediately
+                if attempt < 2:
+                    time.sleep(retry_delay * (2 if response.status_code == 429 else 1))
+                    retry_delay *= 2
+            except Exception:
+                if attempt < 2:
                     time.sleep(retry_delay)
                     retry_delay *= 2
                 continue
-            except requests.exceptions.RequestException as e:
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                continue
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-                    retry_delay *= 2
-                continue
-        
+
         return []
 
+    # ------------------------------------------------------------------
+    # DNS / HTTP probing
+    # ------------------------------------------------------------------
     def check_dns_resolution(self, domain: str) -> Dict:
-        """
-        Check if domain can be resolved via DNS
-        """
-        result = {
-            'domain': domain,
-            'resolves': False,
-            'ip_addresses': [],
-            'mx_records': [],
-            'txt_records': [],
-            'error': None
+        """Check if domain resolves via DNS with bounded resolver timeouts."""
+        result: Dict[str, Any] = {
+            "domain": domain,
+            "resolves": False,
+            "ip_addresses": [],
+            "mx_records": [],
+            "txt_records": [],
+            "error": None,
         }
-        
+
         try:
-            # Check A records
-            answers = dns.resolver.resolve(domain, 'A')
-            result['ip_addresses'] = [str(rdata) for rdata in answers]
-            result['resolves'] = True
-            
-            # Check MX records
+            resolver = dns.resolver.Resolver()
+            resolver.timeout = 2.5
+            resolver.lifetime = 4.0
+
+            answers = resolver.resolve(domain, "A")
+            result["ip_addresses"] = [str(rdata) for rdata in answers]
+            result["resolves"] = bool(result["ip_addresses"])
+
             try:
-                mx_answers = dns.resolver.resolve(domain, 'MX')
-                result['mx_records'] = [str(rdata) for rdata in mx_answers]
-            except:
+                mx_answers = resolver.resolve(domain, "MX")
+                result["mx_records"] = [str(rdata) for rdata in mx_answers]
+            except Exception:
                 pass
-            
-            # Check TXT records
+
             try:
-                txt_answers = dns.resolver.resolve(domain, 'TXT')
-                result['txt_records'] = [str(rdata) for rdata in txt_answers]
-            except:
+                txt_answers = resolver.resolve(domain, "TXT")
+                result["txt_records"] = [str(rdata) for rdata in txt_answers]
+            except Exception:
                 pass
-                
         except Exception as e:
-            result['error'] = str(e)
-        
+            result["error"] = str(e)
+
         return result
 
-    def analyze_domain_similarity(self, original_domain: str, candidate_domain: str) -> Dict:
+    def _free_host_alive(self, domain: str) -> bool:
+        """Free-hosting platforms usually answer DNS for *any* name, so a DNS hit
+        proves nothing: only a site that really answers (HTTP < 400) counts."""
+        for scheme in ("https", "http"):
+            try:
+                resp = self.session.get(
+                    f"{scheme}://{domain}",
+                    timeout=(3, 5),
+                    allow_redirects=True,
+                    stream=True,
+                )
+                code = resp.status_code
+                resp.close()
+                return 200 <= code < 400
+            except Exception:
+                continue
+        return False
+
+    def _resolve_and_probe(self, domain: str) -> Dict:
+        info = self.check_dns_resolution(domain)
+        if info.get("resolves") and _free_hosting_base(domain):
+            info["http_alive"] = self._free_host_alive(domain)
+        return info
+
+    # ------------------------------------------------------------------
+    # Similarity / scoring
+    # ------------------------------------------------------------------
+    def analyze_domain_similarity(
+        self, original_domain: str, candidate_domain: str
+    ) -> Dict:
+        """Evidence-based, offline comparison of a candidate with the target brand.
+
+        Keys are a superset of what the pipeline always used (similarity_score,
+        edit_distance, has_homoglyphs, has_suspicious_keywords, risk_level,
+        brand_embedded) plus match_type, matched_alias, evidence, is_official.
         """
-        Analyze similarity between original and candidate domain
-        """
-        # Simple similarity scoring
-        original_clean = original_domain.lower().replace('.', '')
-        candidate_clean = candidate_domain.lower().replace('.', '')
-        
-        # Calculate edit distance
-        def levenshtein_distance(s1, s2):
-            if len(s1) < len(s2):
-                return levenshtein_distance(s2, s1)
-            if len(s2) == 0:
-                return len(s1)
-            
-            previous_row = list(range(len(s2) + 1))
-            for i, c1 in enumerate(s1):
-                current_row = [i + 1]
-                for j, c2 in enumerate(s2):
-                    insertions = previous_row[j + 1] + 1
-                    deletions = current_row[j] + 1
-                    substitutions = previous_row[j] + (c1 != c2)
-                    current_row.append(min(insertions, deletions, substitutions))
-                previous_row = current_row
-            
-            return previous_row[-1]
-        
-        distance = levenshtein_distance(original_clean, candidate_clean)
-        max_len = max(len(original_clean), len(candidate_clean))
-        similarity_score = 1 - (distance / max_len) if max_len > 0 else 0
-        
-        # Check for homoglyphs
-        has_homoglyphs = False
-        for char, replacements in self.homoglyph_map.items():
-            if char in original_clean and any(rep in candidate_clean for rep in replacements):
-                has_homoglyphs = True
-                break
-        
-        # Check for suspicious keywords
-        has_suspicious_keywords = any(keyword in candidate_clean for keyword in self.suspicious_keywords)
-        
+        try:
+            profile = self.registry.profile_for(original_domain)
+            cand = (candidate_domain or "").lower().strip(".")
+            base = _free_hosting_base(cand)
+
+            if base:
+                # the brand-bearing part is the platform subdomain
+                host_part = cand[: -(len(base) + 1)] if cand != base else ""
+                probe = (host_part.replace(".", "-") or "x") + ".com"
+                res = _sim.analyze(
+                    probe, profile["aliases"], profile["official"],
+                    profile["thai_names"], self.registry.keywords,
+                )
+                res["free_hosting"] = base
+                if res.get("match_type"):
+                    res["match_type"] = f"free_hosting_{res['match_type']}"
+                    res["risk_level"] = "HIGH"
+                    res["similarity_score"] = max(res["similarity_score"], 0.9)
+            else:
+                res = _sim.analyze(
+                    cand, profile["aliases"], profile["official"],
+                    profile["thai_names"], self.registry.keywords,
+                )
+
+            res["brand_embedded"] = res.get("match_type") is not None
+            return res
+        except Exception:
+            return self._legacy_similarity(original_domain, candidate_domain)
+
+    def _legacy_similarity(self, original_domain: str, candidate_domain: str) -> Dict:
+        """Last-resort fallback (whole-label edit distance) if the new engine fails."""
+        orig = _extract_registrable(original_domain)[0] or original_domain.lower()
+        cand = _extract_registrable(candidate_domain)[0] or candidate_domain.lower()
+        dist = _sim.damerau_levenshtein(orig, cand)
+        score = 1 - dist / max(len(orig), len(cand), 1)
         return {
-            'similarity_score': similarity_score,
-            'edit_distance': distance,
-            'has_homoglyphs': has_homoglyphs,
-            'has_suspicious_keywords': has_suspicious_keywords,
-            'risk_level': self._calculate_risk_level(similarity_score, has_homoglyphs, has_suspicious_keywords)
+            "similarity_score": round(score, 4),
+            "edit_distance": dist,
+            "brand_embedded": False,
+            "has_homoglyphs": context_has_homoglyphs(candidate_domain),
+            "has_suspicious_keywords": False,
+            "risk_level": self._calculate_risk_level(score, False, False),
+            "match_type": None,
+            "is_official": False,
         }
 
-    def _calculate_risk_level(self, similarity: float, has_homoglyphs: bool, has_suspicious_keywords: bool) -> str:
-        """
-        Calculate risk level based on similarity analysis
-        """
-        if similarity > 0.9 and (has_homoglyphs or has_suspicious_keywords):
-            return 'HIGH'
-        elif similarity > 0.8:
-            return 'MEDIUM'
-        elif similarity > 0.6:
-            return 'LOW'
-        else:
-            return 'MINIMAL'
+    def _calculate_risk_level(
+        self, similarity: float, has_homoglyphs: bool, has_suspicious_keywords: bool
+    ) -> str:
+        if similarity >= 0.85 and (has_homoglyphs or has_suspicious_keywords):
+            return "HIGH"
+        if similarity >= 0.75:
+            return "MEDIUM"
+        if similarity >= 0.55:
+            return "LOW"
+        return "MINIMAL"
 
-    def _calculate_suspicious_score(self, dns_info: Dict, similarity_info: Dict) -> int:
-        """
-        Calculate overall suspicious score (0-100)
-        """
+    def _calculate_suspicious_score(
+        self, dns_info: Dict, similarity_info: Dict
+    ) -> int:
         score = 0
-        
-        # Similarity score (0-40 points)
-        similarity = similarity_info.get('similarity_score', 0)
+        similarity = similarity_info.get("similarity_score", 0)
         score += int(similarity * 40)
-        
-        # Homoglyphs (20 points)
-        if similarity_info.get('has_homoglyphs', False):
+
+        if similarity_info.get("has_homoglyphs", False):
             score += 20
-        
-        # Suspicious keywords (15 points)
-        if similarity_info.get('has_suspicious_keywords', False):
+        if similarity_info.get("has_suspicious_keywords", False):
             score += 15
-        
-        # DNS resolution (10 points if resolves)
-        if dns_info.get('resolves', False):
+        if dns_info.get("resolves", False):
             score += 10
-        
-        # Edit distance (15 points for close matches)
-        edit_distance = similarity_info.get('edit_distance', 999)
+
+        edit_distance = similarity_info.get("edit_distance", 999)
         if edit_distance <= 2:
             score += 15
         elif edit_distance <= 4:
             score += 10
         elif edit_distance <= 6:
             score += 5
-        
+
         return min(score, 100)
 
     def search_social_media_mentions(self, domain: str) -> List[Dict]:
-        """
-        Search for domain mentions across social media platforms
-        """
-        results = []
-        try:
-            # Search for domain mentions in social media
-            for platform in self.social_platforms:
-                # This is a simplified example - in reality you'd use APIs
-                search_terms = [
-                    f"site:{platform} {domain}",
-                    f"site:{platform} \"{domain}\"",
-                    f"site:{platform} {domain} phishing",
-                    f"site:{platform} {domain} scam"
-                ]
-                
-                for term in search_terms:
-                    # Simulate social media search results
-                    results.append({
-                        'platform': platform,
-                        'search_term': term,
-                        'source': 'social_media',
-                        'discovered_at': datetime.now().isoformat(),
-                        'relevance_score': random.uniform(0.1, 0.9)
-                    })
-                    
-        except Exception as e:
-            pass
-        
-        return results[:10]  # Limit results
+        """No free, reliable social media search API integrated."""
+        return []
 
-    def generate_ai_domains(self, domain: str, max_domains: int = 15) -> List[str]:
-        """
-        Generate AI-powered domain variations using advanced patterns
-        """
-        variations = set()
-        base_domain = domain.lower()
-        
-        # Extract domain parts
-        ext = tldextract.extract(base_domain)
-        domain_name = ext.domain
-        tld = ext.suffix
-        
-        # AI Pattern 1: Phonetic variations
+    def generate_ai_domains(self, domain: str, max_domains: int = 20) -> List[str]:
+        """Phonetic, brand-misspelling and keyboard-proximity variations."""
+        variations: Set[str] = set()
+        domain_name, tld, base_domain = _extract_registrable(domain)
+        if not domain_name or not tld:
+            return []
+
         phonetic_map = {
-            'ph': 'f', 'f': 'ph',
-            'c': 'k', 'k': 'c',
-            'qu': 'kw', 'kw': 'qu',
-            'x': 'ks', 'ks': 'x',
-            'tion': 'shun', 'shun': 'tion'
+            "ph": "f", "f": "ph",
+            "c": "k", "k": "c",
+            "qu": "kw", "kw": "qu",
+            "x": "ks", "ks": "x",
+            "th": "t", "thai": "tai",
         }
-        
         for old, new in phonetic_map.items():
             if old in domain_name:
-                new_domain = domain_name.replace(old, new)
-                variations.add(f"{new_domain}.{tld}")
-        
-        # AI Pattern 2: Common misspellings
+                variations.add(f"{domain_name.replace(old, new)}.{tld}")
+
         misspellings = {
-            'google': ['gogle', 'googel', 'goggle', 'googol'],
-            'microsoft': ['microsft', 'microsoftt', 'microsof'],
-            'facebook': ['facebok', 'faceboook', 'facebookk'],
-            'amazon': ['amazom', 'amazone', 'amazn'],
-            'apple': ['aple', 'appel', 'applle'],
-            'twitter': ['twiter', 'twittter', 'twiterr'],
-            'instagram': ['instgram', 'instagrm', 'instagrram'],
-            'youtube': ['youtub', 'youtbe', 'youtubee']
+            "google": ["gogle", "googel", "goggle"],
+            "microsoft": ["microsft", "microsof"],
+            "facebook": ["facebok", "faceboook"],
+            "amazon": ["amazom", "amazone", "amazn"],
+            "apple": ["aple", "appel"],
+            "youtube": ["youtub", "youtbe"],
+            "kasikornbank": ["kasikornbnk", "kasikonbank", "kasikorn-bank", "kasikornbanks"],
+            "krungthai": ["krungtai", "kungthai", "krung-thai", "krungthaibnk"],
+            "bangkokbank": ["bangkokbnk", "bangkokkbank", "bangkok-bank"],
+            "shopee": ["shope", "shopeee", "sh0pee", "shoppee"],
+            "lazada": ["lazda", "lazadda", "lazadaa"],
+            "truemoney": ["trumoney", "truemone", "true-money"],
         }
-        
         for correct, misspelled_list in misspellings.items():
             if correct in domain_name:
                 for misspelled in misspelled_list:
-                    new_domain = domain_name.replace(correct, misspelled)
-                    variations.add(f"{new_domain}.{tld}")
-        
-        # AI Pattern 3: Keyboard proximity errors
+                    variations.add(f"{domain_name.replace(correct, misspelled)}.{tld}")
+
         keyboard_layout = {
-            'q': ['w', 'a'], 'w': ['q', 'e', 'a', 's'], 'e': ['w', 'r', 's', 'd'],
-            'r': ['e', 't', 'd', 'f'], 't': ['r', 'y', 'f', 'g'], 'y': ['t', 'u', 'g', 'h'],
-            'u': ['y', 'i', 'h', 'j'], 'i': ['u', 'o', 'j', 'k'], 'o': ['i', 'p', 'k', 'l'],
-            'p': ['o', 'l'], 'a': ['q', 'w', 's', 'z'], 's': ['a', 'w', 'e', 'd', 'x', 'z'],
-            'd': ['s', 'e', 'r', 'f', 'c', 'x'], 'f': ['d', 'r', 't', 'g', 'v', 'c'],
-            'g': ['f', 't', 'y', 'h', 'b', 'v'], 'h': ['g', 'y', 'u', 'j', 'n', 'b'],
-            'j': ['h', 'u', 'i', 'k', 'm', 'n'], 'k': ['j', 'i', 'o', 'l', 'm'],
-            'l': ['k', 'o', 'p'], 'z': ['a', 's', 'x'], 'x': ['z', 's', 'd', 'c'],
-            'c': ['x', 'd', 'f', 'v'], 'v': ['c', 'f', 'g', 'b'], 'b': ['v', 'g', 'h', 'n'],
-            'n': ['b', 'h', 'j', 'm'], 'm': ['n', 'j', 'k']
+            "q": ["w", "a"], "w": ["q", "e", "s"], "e": ["w", "r", "d"],
+            "r": ["e", "t", "f"], "t": ["r", "y", "g"], "y": ["t", "u", "h"],
+            "u": ["y", "i", "j"], "i": ["u", "o", "k"], "o": ["i", "p", "l"],
+            "p": ["o", "l"], "a": ["q", "s", "z"], "s": ["a", "w", "d", "x"],
+            "d": ["s", "e", "f", "c"], "f": ["d", "r", "g", "v"],
+            "g": ["f", "t", "h", "b"], "h": ["g", "y", "j", "n"],
+            "j": ["h", "u", "k", "m"], "k": ["j", "i", "l"],
+            "l": ["k", "o", "p"], "z": ["a", "s", "x"], "x": ["z", "s", "c"],
+            "c": ["x", "d", "v"], "v": ["c", "f", "b"], "b": ["v", "g", "n"],
+            "n": ["b", "h", "m"], "m": ["n", "j", "k"],
         }
-        
         for i, char in enumerate(domain_name):
             if char in keyboard_layout:
                 for nearby_char in keyboard_layout[char]:
-                    new_domain = domain_name[:i] + nearby_char + domain_name[i+1:]
-                    variations.add(f"{new_domain}.{tld}")
-        
-        # AI Pattern 4: Cultural and language variations
-        cultural_variations = {
-            'google': ['gugle', 'gugel', 'gugol'],
-            'microsoft': ['mikrosoft', 'mikrosof'],
-            'facebook': ['feisbuk', 'feisbook'],
-            'amazon': ['amazone', 'amazun'],
-            'apple': ['apel', 'aple']
-        }
-        
-        for english, variations_list in cultural_variations.items():
-            if english in domain_name:
-                for variation in variations_list:
-                    new_domain = domain_name.replace(english, variation)
-                    variations.add(f"{new_domain}.{tld}")
-        
-        return list(variations)[:max_domains]
+                    variations.add(
+                        f"{domain_name[:i]}{nearby_char}{domain_name[i + 1:]}.{tld}"
+                    )
+
+        variations.discard(base_domain)
+        return sorted(variations)[:max_domains]
+
+    # ------------------------------------------------------------------
+    # Registration age / geolocation (both skipped offline)
+    # ------------------------------------------------------------------
+    def _lookup_rdap(self, registrable: str) -> Tuple[Optional[int], Optional[str]]:
+        """HTTPS RDAP fallback for TLDs where raw WHOIS fails (e.g., .co.th / .th)."""
+        endpoints = [f"https://rdap.org/domain/{quote(registrable, safe='.')}"]
+        if registrable.endswith(".th"):
+            endpoints.insert(
+                0, f"https://rdap.thains.co.th/domain/{quote(registrable, safe='.')}"
+            )
+
+        for ep in endpoints:
+            try:
+                resp = self.session.get(
+                    ep,
+                    headers={"Accept": "application/rdap+json, application/json"},
+                    timeout=(3, 6),
+                )
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                if not isinstance(data, dict):
+                    continue
+
+                age_days: Optional[int] = None
+                for ev in data.get("events") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    if str(ev.get("eventAction") or "").lower() == "registration":
+                        raw_date = str(ev.get("eventDate") or "").strip()
+                        if raw_date:
+                            dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            days = (datetime.now(timezone.utc) - dt).days
+                            if days >= 0:
+                                age_days = days
+                            break
+
+                registrar: Optional[str] = None
+                for ent in data.get("entities") or []:
+                    if not isinstance(ent, dict):
+                        continue
+                    roles = [str(r).lower() for r in (ent.get("roles") or [])]
+                    if "registrar" in roles:
+                        vcard = ent.get("vcardArray")
+                        if isinstance(vcard, list) and len(vcard) >= 2 and isinstance(vcard[1], list):
+                            for item in vcard[1]:
+                                if isinstance(item, list) and len(item) >= 4 and item[0] == "fn":
+                                    registrar = str(item[3])
+                                    break
+                        if registrar:
+                            break
+
+                if age_days is not None or registrar:
+                    return age_days, registrar
+            except Exception:
+                continue
+
+        return None, None
 
     def analyze_domain_history(self, domain: str) -> Dict:
-        """
-        Analyze domain registration data via WHOIS.
+        """Registration age via WHOIS, with HTTPS RDAP fallback (.co.th etc.)."""
+        _, _, registrable = _extract_registrable(domain)
+        registrable = registrable or domain
 
-        Returns real domain age and registrar info when WHOIS is available.
-        When WHOIS data is missing/unavailable, returns null fields instead of
-        fabricated values, and historical_risk_score is 0 (no signal).
-        """
-        try:
-            import whois  # python-whois
-        except ImportError:
-            return {
-                'domain': domain,
-                'age_days': None,
-                'registration_patterns': {},
-                'historical_risk_score': 0,
-                'whois_available': False,
-                'analysis_date': datetime.now().isoformat()
+        def _unavailable(source: str, **extra: Any) -> Dict[str, Any]:
+            out: Dict[str, Any] = {
+                "domain": registrable,
+                "age_days": None,
+                "registration_patterns": {},
+                "historical_risk_score": 0,
+                "whois_available": False,
+                "source": source,
+                "analysis_date": datetime.now().isoformat(),
             }
+            out.update(extra)
+            return out
 
-        # Only meaningful for registrable domains; strip subdomain part
-        try:
-            ext = tldextract.extract(domain)
-            registrable = ext.top_domain_under_public_suffix or domain
-        except Exception:
-            registrable = domain
+        # The registrable domain of "psu.web.app" is web.app: its age and
+        # registrar describe the platform (old, trusted), not the attacker.
+        if _free_hosting_base(domain):
+            return _unavailable("skipped_free_hosting", free_hosting=True)
+        if self.offline_mode:
+            return _unavailable("skipped_offline")
 
-        try:
-            # whois.whois() opens a raw socket to the registry's WHOIS server
-            # with no timeout of its own — some ccTLDs (.th in particular)
-            # have slow/unreliable WHOIS servers that can hang for minutes.
-            # Run it in a throwaway thread so a stuck lookup can't block the
-            # whole discovery pass; treat a timeout the same as "unavailable".
-            # shutdown(wait=False) on timeout: the hung thread is abandoned
-            # (still holding its stuck socket) instead of blocking here too.
-            whois_executor = ThreadPoolExecutor(max_workers=1)
+        age_days: Optional[int] = None
+        registrar: Optional[str] = None
+        source = "none"
+        last_err: Optional[str] = None
+
+        if not registrable.endswith(".th"):
             try:
-                w = whois_executor.submit(whois.whois, registrable).result(timeout=8)
-            finally:
-                whois_executor.shutdown(wait=False)
+                import whois  # python-whois
 
-            # creation_date may be a list, a datetime, or None
-            creation = w.creation_date
-            if isinstance(creation, list):
-                creation = creation[0] if creation else None
-
-            age_days = None
-            if creation is not None:
+                whois_executor = ThreadPoolExecutor(max_workers=1)
                 try:
-                    created = creation.replace(tzinfo=None)
-                    age_days = (datetime.now() - created).days
-                    if age_days < 0:
-                        age_days = None
-                except Exception:
-                    age_days = None
+                    w = whois_executor.submit(whois.whois, registrable).result(timeout=8)
+                finally:
+                    whois_executor.shutdown(wait=False)
 
-            registrar = w.registrar or None
-            recent_registration = age_days is not None and age_days < 30
+                creation = getattr(w, "creation_date", None)
+                if isinstance(creation, list):
+                    creation = creation[0] if creation else None
+                if creation is not None:
+                    try:
+                        created = creation.replace(tzinfo=None)
+                        days = (datetime.now() - created).days
+                        if days >= 0:
+                            age_days = days
+                    except Exception:
+                        pass
+                registrar = getattr(w, "registrar", None) or None
+                if age_days is not None or registrar:
+                    source = "whois"
+            except Exception as e:
+                last_err = str(e)
 
-            risk_factors = 0
-            if recent_registration:
-                risk_factors += 3
+        if age_days is None:
+            rdap_age, rdap_reg = self._lookup_rdap(registrable)
+            if rdap_age is not None or rdap_reg:
+                age_days = rdap_age if rdap_age is not None else age_days
+                registrar = rdap_reg or registrar
+                source = "rdap"
 
-            registration_patterns = {
-                'registrar': registrar,
-                'recent_registration': recent_registration,
-            }
+        if age_days is None and registrar is None:
+            extra = {"error": last_err} if last_err else {}
+            return _unavailable(source, **extra)
 
+        recent_registration = age_days is not None and age_days < 30
+        risk_factors = 3 if recent_registration else (1 if (age_days is not None and age_days < 90) else 0)
+
+        return {
+            "domain": registrable,
+            "age_days": age_days,
+            "registration_patterns": {
+                "registrar": registrar,
+                "recent_registration": recent_registration,
+            },
+            "historical_risk_score": min(risk_factors * 10, 100),
+            "whois_available": True,
+            "source": source,
+            "analysis_date": datetime.now().isoformat(),
+        }
+
+    def analyze_geolocation(
+        self, domain: str, ip_addresses: Optional[List[str]] = None
+    ) -> Dict:
+        """Geolocation/hosting info via ip-api.com (plain HTTP). Skipped offline."""
+        if self.offline_mode:
             return {
-                'domain': registrable,
-                'age_days': age_days,
-                'registration_patterns': registration_patterns,
-                'historical_risk_score': min(risk_factors * 10, 100),
-                'whois_available': True,
-                'analysis_date': datetime.now().isoformat()
+                "domain": domain,
+                "skipped": "offline_mode",
+                "geolocation_risk_score": 0,
             }
-
-        except Exception as e:
-            # WHOIS lookup failed (rate limited, no record, etc.) — no signal
-            return {
-                'domain': registrable,
-                'age_days': None,
-                'registration_patterns': {},
-                'historical_risk_score': 0,
-                'whois_available': False,
-                'error': str(e),
-                'analysis_date': datetime.now().isoformat()
-            }
-
-    def analyze_geolocation(self, domain: str) -> Dict:
-        """
-        Analyze geolocation and hosting information
-        """
         try:
-            # Get IP address
-            dns_info = self.check_dns_resolution(domain)
-            if not dns_info.get('resolves'):
-                return {'domain': domain, 'error': 'Domain does not resolve'}
-            
-            ip_addresses = dns_info.get('ip_addresses', [])
-            if not ip_addresses:
-                return {'domain': domain, 'error': 'No IP addresses found',
-                        'geolocation_risk_score': 0}
+            ips = ip_addresses
+            if ips is None:
+                dns_info = self.check_dns_resolution(domain)
+                if not dns_info.get("resolves"):
+                    return {
+                        "domain": domain,
+                        "error": "Domain does not resolve",
+                        "geolocation_risk_score": 0,
+                    }
+                ips = dns_info.get("ip_addresses", [])
 
-            # Real geolocation via ip-api.com (free, no key, 45 req/min).
-            # Returns country, ASN/ISP, and proxy/hosting flags per IP.
+            if not ips:
+                return {
+                    "domain": domain,
+                    "error": "No IP addresses found",
+                    "geolocation_risk_score": 0,
+                }
+
             geolocation_data = []
-            for ip in ip_addresses[:3]:  # Analyze first 3 IPs
-                geo = {'ip': ip, 'country': None, 'city': None,
-                       'hosting_provider': None, 'asn': None,
-                       'is_proxy': None, 'is_hosting': None}
+            for ip in ips[:3]:
+                geo = {
+                    "ip": ip,
+                    "country": None,
+                    "city": None,
+                    "hosting_provider": None,
+                    "asn": None,
+                    "is_proxy": None,
+                    "is_hosting": None,
+                }
                 try:
                     resp = self.session.get(
                         f"http://ip-api.com/json/{ip}",
-                        params={'fields': 'status,country,countryCode,city,isp,as,proxy,hosting'},
-                        timeout=10
+                        params={
+                            "fields": "status,country,countryCode,city,isp,as,proxy,hosting"
+                        },
+                        timeout=10,
                     )
                     j = resp.json()
-                    if j.get('status') == 'success':
-                        geo['country'] = j.get('countryCode')
-                        geo['city'] = j.get('city')
-                        geo['hosting_provider'] = j.get('isp')
-                        geo['asn'] = j.get('as')
-                        geo['is_proxy'] = bool(j.get('proxy', False))
-                        geo['is_hosting'] = bool(j.get('hosting', False))
+                    if j.get("status") == "success":
+                        geo["country"] = j.get("countryCode")
+                        geo["city"] = j.get("city")
+                        geo["hosting_provider"] = j.get("isp")
+                        geo["asn"] = j.get("as")
+                        geo["is_proxy"] = bool(j.get("proxy", False))
+                        geo["is_hosting"] = bool(j.get("hosting", False))
                 except Exception:
-                    pass  # leave nulls on lookup failure
+                    pass
                 geolocation_data.append(geo)
 
-            # Risk: only count real proxy/anonymizer signals.
-            # Hosting providers and high-traffic CDN countries are NOT
-            # treated as risk by themselves (avoids false positives).
-            risk_factors = 0
-            for geo in geolocation_data:
-                if geo.get('is_proxy'):
-                    risk_factors += 3
+            risk_factors = sum(3 for g in geolocation_data if g.get("is_proxy"))
 
             return {
-                'domain': domain,
-                'geolocation_data': geolocation_data,
-                'geolocation_risk_score': min(risk_factors * 10, 100),
-                'analysis_date': datetime.now().isoformat()
+                "domain": domain,
+                "geolocation_data": geolocation_data,
+                "geolocation_risk_score": min(risk_factors * 10, 100),
+                "analysis_date": datetime.now().isoformat(),
             }
-
         except Exception as e:
             return {
-                'domain': domain,
-                'error': str(e),
-                'geolocation_risk_score': 0
+                "domain": domain,
+                "error": str(e),
+                "geolocation_risk_score": 0,
             }
 
     def search_dark_web_mentions(self, domain: str) -> List[Dict]:
-        """
-        Search for domain mentions in dark web sources.
-
-        No free, reliable dark web monitoring source is integrated, so this
-        returns an empty list rather than fabricated mentions. Wire a real
-        provider here (e.g. a commercial threat-intel feed) when available.
-        """
+        """No free, reliable dark web monitoring source integrated."""
         return []
 
+    # ------------------------------------------------------------------
+    # More generators / ML-style scoring
+    # ------------------------------------------------------------------
     def generate_advanced_patterns(self, domain: str) -> List[str]:
-        """
-        Generate advanced phishing patterns
-        """
-        variations = set()
-        base_domain = domain.lower()
-        
-        # Extract domain parts
-        ext = tldextract.extract(base_domain)
-        domain_name = ext.domain
-        tld = ext.suffix
-        
-        # Pattern 1: Add phishing patterns
+        """Advanced phishing patterns including Thai hyphen-TLD spoofs."""
+        variations: Set[str] = set()
+        domain_name, tld, base_domain = _extract_registrable(domain)
+        if not domain_name or not tld:
+            return []
+
+        combo_tlds = [tld] if tld == "com" else [tld, "com"]
+
         for pattern in self.phishing_patterns:
-            if pattern.startswith('-'):
-                variations.add(f"{domain_name}{pattern}{tld}")
-            else:
-                variations.add(f"{pattern}{domain_name}.{tld}")
-        
-        # Pattern 2: Add numbers and dates
-        for i in range(1, 10):
-            variations.add(f"{domain_name}{i}.{tld}")
-            variations.add(f"{i}{domain_name}.{tld}")
-        
-        # Add year variations
+            for ctld in combo_tlds:
+                if pattern.startswith("-"):
+                    variations.add(f"{domain_name}{pattern}.{ctld}")
+                else:
+                    variations.add(f"{pattern}{domain_name}.{ctld}")
+
         current_year = datetime.now().year
-        for year in [current_year, current_year-1, current_year+1]:
+        for year in (current_year, current_year - 1):
             variations.add(f"{domain_name}{year}.{tld}")
-            variations.add(f"{year}{domain_name}.{tld}")
-        
-        # Pattern 3: Add common suffixes/prefixes
+            variations.add(f"{domain_name}-{year}.{tld}")
+
         common_affixes = [
-            'new', 'old', 'backup', 'temp', 'test', 'demo', 'beta', 'alpha',
-            'v1', 'v2', 'v3', 'www', 'www2', 'www3', 'm', 'mobile', 'app',
-            'api', 'admin', 'panel', 'control', 'manage', 'system', 'server'
+            "th", "thai", "login", "verify", "secure", "online",
+            "app", "mobile", "m", "pay", "portal", "support",
         ]
-        
         for affix in common_affixes:
-            variations.add(f"{affix}.{domain_name}.{tld}")
-            variations.add(f"{domain_name}.{affix}.{tld}")
             variations.add(f"{affix}{domain_name}.{tld}")
             variations.add(f"{domain_name}{affix}.{tld}")
-        
-        # Pattern 4: Use extended TLDs
+
         for new_tld in self.extended_tlds:
             if new_tld != f".{tld}":
                 variations.add(f"{domain_name}.{new_tld[1:]}")
-        
-        return list(variations)[:30]  # Limit to 30 variations
+
+        variations.discard(base_domain)
+        return sorted(variations)[:40]
 
     def ml_phishing_detection(self, domain: str) -> Dict:
-        """
-        Machine Learning-based phishing detection
-        """
+        """Feature-based domain risk scoring (uses context-aware homoglyph check)."""
         try:
-            # Extract features for ML model
             features = self._extract_ml_features(domain)
-            
-            # Simulate ML prediction (in reality, you'd use a trained model)
-            import random
-            
-            # Calculate ML score based on features
             ml_score = 0
-            
-            # Feature 1: Domain length
-            if len(domain) > 20:
+
+            if features["domain_length"] > 22:
                 ml_score += 10
-            elif len(domain) < 5:
-                ml_score += 15
-            
-            # Feature 2: Number of hyphens
-            hyphen_count = domain.count('-')
-            if hyphen_count > 2:
+            elif features["domain_length"] < 5:
+                ml_score += 10
+
+            if features["hyphen_count"] > 2:
                 ml_score += 20
-            elif hyphen_count > 0:
+            elif features["hyphen_count"] > 0:
                 ml_score += 5
-            
-            # Feature 3: Number of digits
-            digit_count = sum(c.isdigit() for c in domain)
-            if digit_count > 3:
+
+            if features["digit_count"] > 3:
                 ml_score += 15
-            elif digit_count > 0:
+            elif features["digit_count"] > 0:
                 ml_score += 5
-            
-            # Feature 4: Suspicious TLD
-            suspicious_tlds = ['.tk', '.ml', '.ga', '.cf', '.click', '.download']
-            if any(domain.endswith(tld) for tld in suspicious_tlds):
+
+            if features["has_suspicious_tld"]:
                 ml_score += 25
-            
-            # Feature 5: Homoglyph detection
-            if any(char in domain for char in ['0', '1', 'l', 'I', 'O']):
+            if features["has_homoglyphs"]:
                 ml_score += 20
-            
-            # Feature 6: Subdomain depth
-            subdomain_count = domain.count('.')
-            if subdomain_count > 2:
+            if features["subdomain_count"] > 2:
                 ml_score += 10
-            
-            # Feature 7: Suspicious keywords
-            suspicious_keywords = ['secure', 'verify', 'update', 'confirm', 'login']
-            if any(keyword in domain.lower() for keyword in suspicious_keywords):
+            if features["has_suspicious_keywords"]:
                 ml_score += 15
-            
-            # Feature 8: Character entropy
-            import math
-            char_freq = {}
-            for char in domain:
-                char_freq[char] = char_freq.get(char, 0) + 1
-            
-            entropy = 0
-            for count in char_freq.values():
-                p = count / len(domain)
-                entropy -= p * math.log2(p)
-            
-            if entropy > 4.0:  # High entropy
+            if features["character_entropy"] > 4.0:
                 ml_score += 10
-            
-            # Normalize score to 0-100
+
             ml_score = min(ml_score, 100)
-            
-            # Determine confidence
-            if ml_score > 80:
-                confidence = "HIGH"
-            elif ml_score > 60:
-                confidence = "MEDIUM"
-            else:
-                confidence = "LOW"
-            
+            confidence = "HIGH" if ml_score > 80 else ("MEDIUM" if ml_score > 60 else "LOW")
+
             return {
-                'domain': domain,
-                'ml_score': ml_score,
-                'confidence': confidence,
-                'features': features,
-                'prediction': 'PHISHING' if ml_score > 70 else 'LEGITIMATE',
-                'analysis_date': datetime.now().isoformat()
+                "domain": domain,
+                "ml_score": ml_score,
+                "confidence": confidence,
+                "features": features,
+                "prediction": "PHISHING" if ml_score > 70 else "LEGITIMATE",
+                "analysis_date": datetime.now().isoformat(),
             }
-            
         except Exception as e:
             return {
-                'domain': domain,
-                'error': str(e),
-                'ml_score': 0,
-                'confidence': 'LOW',
-                'prediction': 'UNKNOWN'
+                "domain": domain,
+                "error": str(e),
+                "ml_score": 0,
+                "confidence": "LOW",
+                "prediction": "UNKNOWN",
             }
 
     def _extract_ml_features(self, domain: str) -> Dict:
-        """
-        Extract features for machine learning model
-        """
-        features = {
-            'domain_length': len(domain),
-            'hyphen_count': domain.count('-'),
-            'digit_count': sum(c.isdigit() for c in domain),
-            'subdomain_count': domain.count('.'),
-            'has_suspicious_tld': any(domain.endswith(tld) for tld in ['.tk', '.ml', '.ga', '.cf']),
-            'has_homoglyphs': any(char in domain for char in ['0', '1', 'l', 'I', 'O']),
-            'has_suspicious_keywords': any(keyword in domain.lower() for keyword in ['secure', 'verify', 'update']),
-            'character_entropy': self._calculate_entropy(domain),
-            'vowel_ratio': sum(1 for c in domain.lower() if c in 'aeiou') / len(domain) if domain else 0,
-            'consonant_ratio': sum(1 for c in domain.lower() if c.isalpha() and c not in 'aeiou') / len(domain) if domain else 0
+        suspicious_tlds = (
+            ".tk", ".ml", ".ga", ".cf", ".click", ".download", ".top", ".xyz", ".vip", ".icu"
+        )
+        return {
+            "domain_length": len(domain),
+            "hyphen_count": domain.count("-"),
+            "digit_count": sum(c.isdigit() for c in domain),
+            "subdomain_count": domain.count("."),  # dots, including the TLD's
+            "has_suspicious_tld": any(domain.lower().endswith(t) for t in suspicious_tlds),
+            "has_homoglyphs": context_has_homoglyphs(domain),
+            "has_suspicious_keywords": any(
+                kw in domain.lower() for kw in ("secure", "verify", "update", "login", "confirm", "otp", "kyc")
+            ),
+            "character_entropy": self._calculate_entropy(domain),
+            "vowel_ratio": sum(1 for c in domain.lower() if c in "aeiou") / len(domain) if domain else 0.0,
+            "consonant_ratio": sum(1 for c in domain.lower() if c.isalpha() and c not in "aeiou") / len(domain) if domain else 0.0,
         }
-        return features
 
     def _calculate_entropy(self, text: str) -> float:
-        """
-        Calculate Shannon entropy of text
-        """
         if not text:
             return 0.0
-        
-        char_freq = {}
+        char_freq: Dict[str, int] = {}
         for char in text:
             char_freq[char] = char_freq.get(char, 0) + 1
-        
         entropy = 0.0
+        n = len(text)
         for count in char_freq.values():
-            p = count / len(text)
+            p = count / n
             entropy -= p * math.log2(p)
-        
         return entropy
 
     def generate_ml_enhanced_domains(self, domain: str) -> List[str]:
-        """
-        Generate domains using ML-enhanced patterns
-        """
-        variations = set()
-        base_domain = domain.lower()
-        
-        # Extract domain parts
-        ext = tldextract.extract(base_domain)
-        domain_name = ext.domain
-        tld = ext.suffix
-        
-        # ML Pattern 1: High-entropy variations
-        high_entropy_chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
-        for i in range(len(domain_name)):
-            for char in high_entropy_chars:
-                new_domain = domain_name[:i] + char + domain_name[i+1:]
-                if self._calculate_entropy(new_domain) > 4.0:
-                    variations.add(f"{new_domain}.{tld}")
-        
-        # ML Pattern 2: Suspicious TLD combinations
-        suspicious_tlds = ['.tk', '.ml', '.ga', '.cf', '.click', '.download', '.exe']
+        """Targeted high-risk TLD and Thai/scam-pattern variations."""
+        variations: Set[str] = set()
+        domain_name, tld, base_domain = _extract_registrable(domain)
+        if not domain_name or not tld:
+            return []
+
+        suspicious_tlds = [".top", ".xyz", ".vip", ".icu", ".shop", ".cc", ".click", ".tk", ".ml"]
         for new_tld in suspicious_tlds:
             variations.add(f"{domain_name}.{new_tld[1:]}")
-        
-        # ML Pattern 3: High hyphen count variations
-        for i in range(1, 4):
-            variations.add(f"{domain_name}-{i}.{tld}")
-            variations.add(f"{i}-{domain_name}.{tld}")
-            variations.add(f"{domain_name}-{i}-{domain_name}.{tld}")
-        
-        # ML Pattern 4: Digit-heavy variations
-        for i in range(10):
-            variations.add(f"{domain_name}{i}{i}.{tld}")
-            variations.add(f"{i}{i}{domain_name}.{tld}")
-        
-        return list(variations)[:20]  # Limit to 20 variations
 
-    def _pre_filter_domains(self, target_domain: str, domains: List[str], max_workers: int = 10) -> List[str]:
+        for suffix in ("24", "88", "99", "365", "th", "online", "vip"):
+            variations.add(f"{domain_name}{suffix}.{tld}")
+            variations.add(f"{domain_name}-{suffix}.{tld}")
+
+        variations.discard(base_domain)
+        return sorted(variations)[:20]
+
+    # ------------------------------------------------------------------
+    # Pipeline
+    # ------------------------------------------------------------------
+    def _pre_filter_domains(
+        self,
+        target_domain: str,
+        domains: List[str],
+        max_workers: int = 12,
+        external_domains: Optional[Set[str]] = None,
+    ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
+        """Keep candidates that resolve AND show concrete evidence of imitating the brand.
+
+        Replaces the old rule (whole-label edit distance <= 5, or any keyword),
+        which kept unrelated short names such as ps.ac.th for psu.ac.th.
+        Domains found by CT/urlscan/feeds only need to mention the brand.
         """
-        Pre-filter domains by checking DNS resolution and basic similarity
-        Only return domains that actually resolve and are potentially suspicious
-        """
-        resolvable_domains = []
-        
+        resolvable_domains: List[str] = []
+        dns_cache: Dict[str, Dict[str, Any]] = {}
+        _, _, official_reg = _extract_registrable(target_domain)
+        external = external_domains or set()
+
+        clean_list = [
+            d.lower().strip(".")
+            for d in dict.fromkeys(domains)
+            if d and not _is_official_or_subdomain(d, official_reg)
+        ]
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit DNS resolution tasks
             dns_futures = {
-                executor.submit(self.check_dns_resolution, domain): domain 
-                for domain in domains
+                executor.submit(self._resolve_and_probe, domain): domain
+                for domain in clean_list
             }
-            
-            # Collect DNS results
             for future in as_completed(dns_futures):
                 domain = dns_futures[future]
                 try:
                     dns_result = future.result()
-                    if dns_result['resolves']:
-                        # Quick similarity check
-                        similarity_info = self.analyze_domain_similarity(target_domain, domain)
-                        
-                        # Only include domains that are potentially suspicious
-                        if (similarity_info.get('similarity_score', 0) > 0.3 or 
-                            similarity_info.get('has_homoglyphs', False) or
-                            similarity_info.get('has_suspicious_keywords', False) or
-                            similarity_info.get('edit_distance', 999) <= 5):
-                            resolvable_domains.append(domain)
-                            
-                except Exception as e:
+                    if not dns_result.get("resolves"):
+                        continue
+                    if _free_hosting_base(domain) and not dns_result.get("http_alive"):
+                        continue  # wildcard DNS: name resolves but no site exists
+
+                    similarity_info = self.analyze_domain_similarity(target_domain, domain)
+                    if similarity_info.get("is_official"):
+                        continue
+                    keep = similarity_info.get("match_type") is not None
+                    if not keep and domain in external:
+                        keep = self._mentions_brand(target_domain, domain)
+                    if keep:
+                        resolvable_domains.append(domain)
+                        dns_cache[domain] = dns_result
+                except Exception:
                     pass
-        
-        return resolvable_domains
 
-    def discover_suspicious_domains(self, target_domain: str, max_workers: int = 10) -> Dict:
-        """
-        Main function to discover suspicious domains using all methods
-        """
-        
-        results = {
-            'target_domain': target_domain,
-            'discovered_at': datetime.now().isoformat(),
-            'typo_variations': [],
-            'certificate_domains': [],
-            'urlscan_domains': [],
-            'dns_analysis': [],
-            'suspicious_domains': [],
-            'summary': {
-                'total_discovered': 0,
-                'high_risk': 0,
-                'medium_risk': 0,
-                'low_risk': 0,
-                'resolves': 0
-            }
+        return resolvable_domains, dns_cache
+
+    def discover_suspicious_domains(
+        self, target_domain: str, max_workers: int = 12
+    ) -> Dict:
+        """Main function to discover suspicious domains using all methods."""
+        results: Dict[str, Any] = {
+            "target_domain": target_domain,
+            "discovered_at": datetime.now().isoformat(),
+            "typo_variations": [],
+            "thai_brand_patterns": [],
+            "free_hosting_variations": [],
+            "certificate_domains": [],
+            "urlscan_domains": [],
+            "feed_domains": [],
+            "feed_status": {},
+            "dns_analysis": [],
+            "suspicious_domains": [],
+            "summary": {
+                "total_discovered": 0,
+                "high_risk": 0,
+                "medium_risk": 0,
+                "low_risk": 0,
+                "resolves": 0,
+                "by_match_type": {},
+            },
         }
-        
-        # 1. Generate typo variations
-        typo_variations = self.generate_typo_variations(target_domain)
-        results['typo_variations'] = typo_variations
-        
-        # 1.5. Generate AI-powered variations
-        ai_variations = self.generate_ai_domains(target_domain)
-        results['ai_variations'] = ai_variations
-        
-        # 1.6. Generate advanced patterns
-        advanced_patterns = self.generate_advanced_patterns(target_domain)
-        results['advanced_patterns'] = advanced_patterns
-        
-        # 1.7. Generate ML-enhanced patterns
-        ml_patterns = self.generate_ml_enhanced_domains(target_domain)
-        results['ml_patterns'] = ml_patterns
-        
-        # 2. Search certificate transparency (with fallback)
-        if not self.offline_mode:
-            try:
-                cert_domains = self.search_certificate_transparency(target_domain)
-                results['certificate_domains'] = cert_domains
-            except Exception as e:
-                results['certificate_domains'] = []
-        else:
-            results['certificate_domains'] = []
-        
-        # 3. Search URLScan (with fallback)
-        if not self.offline_mode:
-            try:
-                urlscan_domains = self.search_urlscan(target_domain)
-                results['urlscan_domains'] = urlscan_domains
-            except Exception as e:
-                results['urlscan_domains'] = []
-        else:
-            results['urlscan_domains'] = []
-        
-        # 4. Search social media mentions
-        social_mentions = self.search_social_media_mentions(target_domain)
-        results['social_media_mentions'] = social_mentions
-        
-        # 5. Search dark web mentions
-        dark_web_mentions = self.search_dark_web_mentions(target_domain)
-        results['dark_web_mentions'] = dark_web_mentions
-        
-        # 6. Combine all generated domains
-        all_generated_domains = set()
-        all_generated_domains.update(typo_variations)
-        all_generated_domains.update(ai_variations)
-        all_generated_domains.update(advanced_patterns)
-        all_generated_domains.update(ml_patterns)
-        
-        # 7. Pre-filter domains with DNS resolution and basic similarity check
-        resolvable_domains = self._pre_filter_domains(target_domain, list(all_generated_domains), max_workers)
-        
-        # Add external domains to resolvable list (if any)
-        external_domains = []
-        external_domains.extend([d['domain'] for d in results.get('certificate_domains', [])])
-        external_domains.extend([d['domain'] for d in results.get('urlscan_domains', [])])
-        
-        if external_domains:
-            external_resolvable = self._pre_filter_domains(target_domain, external_domains, max_workers)
-            resolvable_domains.extend(external_resolvable)
 
-        # Deduplicate while preserving order. CT/urlscan often return the same
-        # host many times, which would otherwise be analyzed and emitted
-        # repeatedly in dns_analysis.
+        typo_variations = self.generate_typo_variations(target_domain)
+        results["typo_variations"] = typo_variations
+
+        ai_variations = self.generate_ai_domains(target_domain)
+        results["ai_variations"] = ai_variations
+
+        advanced_patterns = self.generate_advanced_patterns(target_domain)
+        results["advanced_patterns"] = advanced_patterns
+
+        ml_patterns = self.generate_ml_enhanced_domains(target_domain)
+        results["ml_patterns"] = ml_patterns
+
+        thai_patterns = self.generate_thai_brand_domains(target_domain)
+        results["thai_brand_patterns"] = thai_patterns
+
+        free_hosting_variations = self.generate_free_hosting_domains(target_domain)
+        results["free_hosting_variations"] = free_hosting_variations
+
+        if not self.offline_mode:
+            try:
+                results["certificate_domains"] = self.search_certificate_transparency(
+                    target_domain
+                )
+            except Exception:
+                results["certificate_domains"] = []
+            try:
+                results["urlscan_domains"] = self.search_urlscan(target_domain)
+            except Exception:
+                results["urlscan_domains"] = []
+            try:
+                results["feed_domains"] = self.search_phishing_feeds(target_domain)
+            except Exception as e:
+                results["feed_domains"] = []
+                self.feed_status = {"error": f"{type(e).__name__}: {e}"}
+            results["feed_status"] = dict(self.feed_status)
+
+        results["social_media_mentions"] = self.search_social_media_mentions(target_domain)
+        results["dark_web_mentions"] = self.search_dark_web_mentions(target_domain)
+
+        external_domains: Set[str] = set()
+        for key in ("certificate_domains", "urlscan_domains", "feed_domains"):
+            external_domains.update(
+                d["domain"] for d in results.get(key, []) if d.get("domain")
+            )
+
+        # รวม candidate ทั้งหมดแล้ว pre-filter ด้วย DNS จริงรอบเดียว
+        all_candidates: List[str] = []
+        for group in (
+            typo_variations, ai_variations, advanced_patterns, ml_patterns,
+            thai_patterns, free_hosting_variations, sorted(external_domains),
+        ):
+            all_candidates.extend(group)
+
+        resolvable_domains, dns_cache = self._pre_filter_domains(
+            target_domain, all_candidates, max_workers, external_domains
+        )
         resolvable_domains = list(dict.fromkeys(resolvable_domains))
 
-        # 8. Analyze only resolvable domains (much more efficient!)
         if resolvable_domains:
-            
+            # Similarity is local and fast: compute it first and use it to put the
+            # strongest candidates at the front, so the 25/35 slots for the slower
+            # WHOIS / geolocation / ML steps go to the most suspicious domains
+            # (the old order was whichever DNS answer arrived first).
+            similarity_results = {
+                d: self.analyze_domain_similarity(target_domain, d)
+                for d in resolvable_domains
+            }
+            risk_rank = {"HIGH": 2, "MEDIUM": 1}
+            resolvable_domains.sort(
+                key=lambda d: (
+                    -risk_rank.get(similarity_results[d].get("risk_level"), 0),
+                    -similarity_results[d].get("similarity_score", 0),
+                    d,
+                )
+            )
+
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit similarity analysis tasks
-                similarity_futures = {
-                    executor.submit(self.analyze_domain_similarity, target_domain, domain): domain 
-                    for domain in resolvable_domains
-                }
-                
-                # Submit historical analysis tasks (limit to top 20 most similar)
                 historical_futures = {
-                    executor.submit(self.analyze_domain_history, domain): domain 
-                    for domain in resolvable_domains[:20]  # Limit to first 20 for performance
+                    executor.submit(self.analyze_domain_history, domain): domain
+                    for domain in resolvable_domains[:25]
                 }
-                
-                # Submit geolocation analysis tasks (limit to top 20 most similar)
                 geolocation_futures = {
-                    executor.submit(self.analyze_geolocation, domain): domain 
-                    for domain in resolvable_domains[:20]  # Limit to first 20 for performance
+                    executor.submit(
+                        self.analyze_geolocation,
+                        domain,
+                        (dns_cache.get(domain) or {}).get("ip_addresses"),
+                    ): domain
+                    for domain in resolvable_domains[:25]
                 }
-                
-                # Submit ML analysis tasks (limit to top 30 most similar)
                 ml_futures = {
-                    executor.submit(self.ml_phishing_detection, domain): domain 
-                    for domain in resolvable_domains[:30]  # Limit to first 30 for performance
+                    executor.submit(self.ml_phishing_detection, domain): domain
+                    for domain in resolvable_domains[:35]
                 }
-                
-                # Collect similarity results
-                similarity_results = {}
-                for future in as_completed(similarity_futures):
-                    domain = similarity_futures[future]
-                    try:
-                        similarity_results[domain] = future.result()
-                    except Exception as e:
-                        pass
-                
-                # Collect historical results
+
                 historical_results = {}
                 for future in as_completed(historical_futures):
-                    domain = historical_futures[future]
+                    dom = historical_futures[future]
                     try:
-                        historical_results[domain] = future.result()
-                    except Exception as e:
+                        historical_results[dom] = future.result()
+                    except Exception:
                         pass
-                
-                # Collect geolocation results
+
                 geolocation_results = {}
                 for future in as_completed(geolocation_futures):
-                    domain = geolocation_futures[future]
+                    dom = geolocation_futures[future]
                     try:
-                        geolocation_results[domain] = future.result()
-                    except Exception as e:
+                        geolocation_results[dom] = future.result()
+                    except Exception:
                         pass
-                
-                # Collect ML results
+
                 ml_results = {}
                 for future in as_completed(ml_futures):
-                    domain = ml_futures[future]
+                    dom = ml_futures[future]
                     try:
-                        ml_results[domain] = future.result()
-                    except Exception as e:
+                        ml_results[dom] = future.result()
+                    except Exception:
                         pass
-            
-            # 9. Combine results and calculate risk
+
+            by_match: Dict[str, int] = {}
             for domain in resolvable_domains:
-                # Get DNS info (already resolved in pre-filtering)
-                dns_info = {'domain': domain, 'resolves': True, 'ip_addresses': [], 'mx_records': [], 'txt_records': []}
+                dns_info = dns_cache.get(
+                    domain,
+                    {
+                        "domain": domain,
+                        "resolves": True,
+                        "ip_addresses": [],
+                        "mx_records": [],
+                        "txt_records": [],
+                    },
+                )
                 similarity_info = similarity_results.get(domain, {})
                 historical_info = historical_results.get(domain, {})
                 geolocation_info = geolocation_results.get(domain, {})
                 ml_info = ml_results.get(domain, {})
-                
-                # Calculate enhanced suspicious score
+
                 base_score = self._calculate_suspicious_score(dns_info, similarity_info)
-                historical_score = historical_info.get('historical_risk_score', 0)
-                geolocation_score = geolocation_info.get('geolocation_risk_score', 0)
-                ml_score = ml_info.get('ml_score', 0)
-                
-                # Combine scores with weights (including ML)
-                enhanced_score = int((base_score * 0.3) + (historical_score * 0.2) + (geolocation_score * 0.2) + (ml_score * 0.3))
-                
+                historical_score = historical_info.get("historical_risk_score", 0)
+                geolocation_score = geolocation_info.get("geolocation_risk_score", 0)
+                ml_score = ml_info.get("ml_score", 0)
+
+                enhanced_score = int(
+                    (base_score * 0.3)
+                    + (historical_score * 0.2)
+                    + (geolocation_score * 0.2)
+                    + (ml_score * 0.3)
+                )
+
                 domain_analysis = {
-                    'domain': domain,
-                    'dns_resolution': dns_info,
-                    'similarity_analysis': similarity_info,
-                    'historical_analysis': historical_info,
-                    'geolocation_analysis': geolocation_info,
-                    'ml_analysis': ml_info,
-                    'risk_level': similarity_info.get('risk_level', 'MINIMAL'),
-                    'suspicious_score': enhanced_score,
-                    'base_score': base_score,
-                    'historical_score': historical_score,
-                    'geolocation_score': geolocation_score,
-                    'ml_score': ml_score
+                    "domain": domain,
+                    "dns_resolution": dns_info,
+                    "similarity_analysis": similarity_info,
+                    "historical_analysis": historical_info,
+                    "geolocation_analysis": geolocation_info,
+                    "ml_analysis": ml_info,
+                    "risk_level": similarity_info.get("risk_level", "MINIMAL"),
+                    "suspicious_score": enhanced_score,
+                    "base_score": base_score,
+                    "historical_score": historical_score,
+                    "geolocation_score": geolocation_score,
+                    "ml_score": ml_score,
                 }
-                
-                results['dns_analysis'].append(domain_analysis)
-                
-                # Add to suspicious domains if meets criteria
-                if (similarity_info.get('similarity_score', 0) > 0.7 or 
-                    similarity_info.get('has_homoglyphs', False) or
-                    similarity_info.get('has_suspicious_keywords', False)):
-                    results['suspicious_domains'].append(domain_analysis)
-                    
-                    # Update summary
-                    risk_level = similarity_info.get('risk_level', 'MINIMAL')
-                    if risk_level == 'HIGH':
-                        results['summary']['high_risk'] += 1
-                    elif risk_level == 'MEDIUM':
-                        results['summary']['medium_risk'] += 1
-                    elif risk_level == 'LOW':
-                        results['summary']['low_risk'] += 1
-        
-        results['summary']['total_discovered'] = len(resolvable_domains)
-        results['summary']['resolves'] = len(resolvable_domains)
-        
+
+                results["dns_analysis"].append(domain_analysis)
+
+                match_type = similarity_info.get("match_type")
+                if match_type:
+                    results["suspicious_domains"].append(domain_analysis)
+                    by_match[match_type] = by_match.get(match_type, 0) + 1
+                    risk_level = similarity_info.get("risk_level", "MINIMAL")
+                    if risk_level == "HIGH":
+                        results["summary"]["high_risk"] += 1
+                    elif risk_level == "MEDIUM":
+                        results["summary"]["medium_risk"] += 1
+                    elif risk_level == "LOW":
+                        results["summary"]["low_risk"] += 1
+            results["summary"]["by_match_type"] = by_match
+
+        results["summary"]["total_discovered"] = len(resolvable_domains)
+        results["summary"]["resolves"] = len(resolvable_domains)
         return results
 
 
 def discover_domains(target_domain: str, offline_mode: bool = False) -> Dict:
-    """
-    Convenience function to discover suspicious domains
-    
-    Args:
-        target_domain: The domain to analyze
-        offline_mode: If True, skip external API calls (crt.sh, URLScan)
-    """
+    """Convenience function to discover suspicious domains."""
     discovery = DomainDiscovery(offline_mode=offline_mode)
     return discovery.discover_suspicious_domains(target_domain)
 
 
 if __name__ == "__main__":
-    # Example usage
-    target = "google.com"
+    target = "kasikornbank.com"
     results = discover_domains(target)
-    
+
     print(f"\n🎯 Discovery Results for {target}:")
     print(f"Total discovered: {results['summary']['total_discovered']}")
     print(f"Suspicious domains: {len(results['suspicious_domains'])}")
-    
-    # Show top suspicious domains
-    suspicious = sorted(results['suspicious_domains'], 
-                       key=lambda x: x['suspicious_score'], reverse=True)[:10]
-    
-    print(f"\n🚨 Top 10 Most Suspicious Domains:")
+    for feed, status in (results.get("feed_status") or {}).items():
+        print(f"Feed {feed}: {status}")
+
+    suspicious = sorted(
+        results["suspicious_domains"],
+        key=lambda x: x["suspicious_score"],
+        reverse=True,
+    )[:10]
+
+    print("\n🚨 Top 10 Most Suspicious Domains:")
     for i, domain_info in enumerate(suspicious, 1):
-        domain = domain_info['domain']
-        score = domain_info['suspicious_score']
-        risk = domain_info['risk_level']
-        resolves = "✅" if domain_info['dns_resolution']['resolves'] else "❌"
-        print(f"{i:2d}. {domain} (Score: {score}, Risk: {risk}, DNS: {resolves})")
+        dom = domain_info["domain"]
+        score = domain_info["suspicious_score"]
+        risk = domain_info["risk_level"]
+        resolves = "✅" if domain_info["dns_resolution"]["resolves"] else "❌"
+        print(f"{i:2d}. {dom} (Score: {score}, Risk: {risk}, DNS: {resolves})")
