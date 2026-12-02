@@ -263,7 +263,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   [data-theme="sage"] .q-chip:hover { background: #7B9669; color: #fff; }
   [data-theme="sage"] .hist-head { color: #BAC8B1; }
-  [data-theme="sage"] aside button:not(.theme-dot) {
+  [data-theme="sage"] aside button:not(.theme-dot):not(.primary):not(.batch-btn) {
     background: rgba(230, 230, 230, 0.12);
     border-color: rgba(186, 200, 177, 0.30);
     color: #E6E6E6;
@@ -340,7 +340,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="amber"] aside input[type="text"]::placeholder { color: #FCF8D8; opacity: 0.78; }
   [data-theme="amber"] .q-chip { background: rgba(252,248,216,0.18); border-color: rgba(252,248,216,0.45); color: #FCF8D8; }
   [data-theme="amber"] .q-chip:hover { background: #DD700B; color: #fff; border-color: #DD700B; }
-  [data-theme="amber"] aside button:not(.theme-dot) { background: rgba(252,248,216,0.15); border-color: rgba(252,248,216,0.35); color: #FCF8D8; }
+  [data-theme="amber"] aside button:not(.theme-dot):not(.primary):not(.batch-btn) { background: rgba(252,248,216,0.15); border-color: rgba(252,248,216,0.35); color: #FCF8D8; }
   [data-theme="amber"] .hist-item { background: rgba(252,248,216,0.10); border-color: rgba(252,248,216,0.24); color: #fff; }
   [data-theme="amber"] .hist-item.active { background: linear-gradient(135deg, rgba(221,112,11,0.75), rgba(124,125,117,0.55)); border-color: #FCF8D8; }
   [data-theme="amber"] button.primary { background: linear-gradient(135deg, #DD700B, #B85800); border-color: #FCF8D8; color: #fff; }
@@ -384,7 +384,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="mocha"] aside input[type="text"]::placeholder { color: #CCB499; opacity: 0.8; }
   [data-theme="mocha"] .q-chip { background: rgba(200,144,109,0.22); border-color: rgba(204,180,153,0.45); color: #EBEFEE; }
   [data-theme="mocha"] .q-chip:hover { background: #BB6C43; color: #fff; border-color: #BB6C43; }
-  [data-theme="mocha"] aside button:not(.theme-dot) { background: rgba(235,239,238,0.12); border-color: rgba(204,180,153,0.30); color: #EBEFEE; }
+  [data-theme="mocha"] aside button:not(.theme-dot):not(.primary):not(.batch-btn) { background: rgba(235,239,238,0.12); border-color: rgba(204,180,153,0.30); color: #EBEFEE; }
   [data-theme="mocha"] .hist-item { background: rgba(235,239,238,0.07); border-color: rgba(204,180,153,0.22); color: #EBEFEE; }
   [data-theme="mocha"] .hist-item.active { background: linear-gradient(135deg, rgba(187,108,67,0.60), rgba(200,144,109,0.42)); border-color: #CCB499; }
   [data-theme="mocha"] button.primary { background: linear-gradient(135deg, #BB6C43, #C8906D); border-color: #CCB499; color: #fff; }
@@ -514,8 +514,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --cyan: #5B35A6;
   }
   [data-mode="light"][data-theme="violet"] aside { color: #F6F2FF; }
+  [data-mode="light"][data-theme="violet"] .scan-box { background: rgba(255,255,255,0.09); border-color: rgba(196,174,244,0.32); }
+  [data-mode="light"][data-theme="violet"] .scan-box label { color: #DCCE40; }
   [data-mode="light"][data-theme="violet"] aside input[type="text"] { background: rgba(255,255,255,0.12); color: #fff; border-color: rgba(196,174,244,0.38); }
-  [data-mode="light"][data-theme="violet"] aside button:not(.theme-dot) { background: rgba(255,255,255,0.12); color: #F6F2FF; border-color: rgba(196,174,244,0.32); }
+  [data-mode="light"][data-theme="violet"] aside input[type="text"]::placeholder { color: #C4AEF4; opacity: 0.85; }
+  [data-mode="light"][data-theme="violet"] .q-chip { background: rgba(196,174,244,0.18); border-color: rgba(196,174,244,0.45); color: #F6F2FF; }
+  [data-mode="light"][data-theme="violet"] .q-chip:hover { background: #DCCE40; color: #241349; border-color: #DCCE40; }
+  [data-mode="light"][data-theme="violet"] aside button:not(.theme-dot):not(.primary):not(.batch-btn) { background: rgba(255,255,255,0.12); color: #F6F2FF; border-color: rgba(196,174,244,0.32); }
+  [data-mode="light"][data-theme="violet"] button.primary { background: linear-gradient(135deg, #DCCE40, #C8B824); border-color: #F3E97A; color: #241349; font-weight: 800; }
+  [data-mode="light"][data-theme="violet"] button.batch-btn { background: linear-gradient(135deg, #C4AEF4, #9E82E8); border-color: #C4AEF4; color: #241349; font-weight: 800; }
   [data-mode="light"][data-theme="violet"] .hist-item { background: rgba(255,255,255,0.08); color: #F6F2FF; border-color: rgba(196,174,244,0.22); }
   [data-mode="light"][data-theme="violet"] .hist-head, [data-mode="light"][data-theme="violet"] .hist-meta { color: #C4AEF4; }
   [data-mode="light"][data-theme="violet"] .drawer { background: #FFFFFF; color: #27154C; }
