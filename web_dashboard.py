@@ -548,9 +548,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .b-susp  { background: rgba(245,158,11,0.18); color: var(--amber); border: 1px solid rgba(251,191,36,0.5); }
   .b-benign{ background: rgba(16,185,129,0.16); color: var(--green); border: 1px solid rgba(52,211,153,0.45); }
   .http-b { padding: 2px 7px; border-radius: 6px; font-family: Consolas, monospace; font-size: 11px; font-weight: 700; }
-  .h-ok  { background: rgba(16,185,129,0.20); color: var(--green); }
-  .h-err { background: rgba(244,63,94,0.20); color: var(--red); }
+  .h-1xx { background: rgba(148,163,184,0.22); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.4); }
+  .h-2xx, .h-ok { background: rgba(16,185,129,0.20); color: var(--green); border: 1px solid rgba(52,211,153,0.4); }
+  .h-3xx { background: rgba(56,189,248,0.20); color: var(--cyan); border: 1px solid rgba(56,189,248,0.45); }
+  .h-4xx { background: rgba(245,158,11,0.22); color: var(--amber); border: 1px solid rgba(251,191,36,0.45); }
+  .h-5xx, .h-err { background: rgba(244,63,94,0.20); color: var(--red); border: 1px solid rgba(251,113,133,0.45); }
   .h-na  { background: rgba(148,163,184,0.16); color: var(--muted); }
+  .http-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; align-items: center; }
+  .http-pill-btn { padding: 4px 10px; font-size: 11px; border-radius: 999px; }
+  .http-pill-btn.active { background: linear-gradient(135deg, #404E3B, #7B9669); color: #fff; border-color: transparent; }
   .tag { padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; white-space: nowrap; border: 1px solid var(--border); background: var(--panel2); }
   .t-domain { background: rgba(56,189,248,0.15); border-color: rgba(56,189,248,0.45); color: var(--cyan); }
   .t-url    { background: rgba(167,139,250,0.15); border-color: rgba(167,139,250,0.45); color: var(--accent2); }
@@ -714,6 +720,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="filter-btn" onclick="setFilter('benign', this)">✅ Benign</button>
         </div>
       </div>
+      <div id="httpFilterBar" class="http-filter-bar">
+        <span style="font-size:11px;color:var(--muted);font-weight:700;">🌐 กรอง HTTP Status:</span>
+        <button class="http-pill-btn active" onclick="setHttpFilter('all', this)">ทั้งหมด</button>
+        <button class="http-pill-btn" onclick="setHttpFilter('1xx', this)">1xx (<span id="hc1">0</span>)</button>
+        <button class="http-pill-btn" onclick="setHttpFilter('2xx', this)">2xx (<span id="hc2">0</span>)</button>
+        <button class="http-pill-btn" onclick="setHttpFilter('3xx', this)">3xx (<span id="hc3">0</span>)</button>
+        <button class="http-pill-btn" onclick="setHttpFilter('4xx', this)">4xx (<span id="hc4">0</span>)</button>
+        <button class="http-pill-btn" onclick="setHttpFilter('5xx', this)">5xx (<span id="hc5">0</span>)</button>
+        <button class="http-pill-btn" onclick="setHttpFilter('ERR', this)">N/A (<span id="hcE">0</span>)</button>
+      </div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -757,6 +773,7 @@ let historyList = [];
 let currentFile = "";
 let currentData = null;
 let currentFilter = "all";
+let currentHttpFilter = "all";
 let sortKey = "score";
 let sortAsc = false;
 let pollTimer = null;
@@ -786,12 +803,21 @@ function vBadge(v) {
   if (l === "suspicious") return '<span class="badge b-susp">⚠️ Suspicious</span>';
   return '<span class="badge b-benign">✅ Benign</span>';
 }
-function hBadge(st) {
-  if (st === null || st === undefined || st === "") return '<span class="http-b h-na">N/A</span>';
+function httpClassOf(st) {
+  if (st === null || st === undefined || st === "") return "ERR";
   const n = Number(st);
-  if (n >= 200 && n < 300) return `<span class="http-b h-ok">${n}</span>`;
-  if (!Number.isNaN(n)) return `<span class="http-b h-err">${n}</span>`;
-  return `<span class="http-b h-na">${esc(st)}</span>`;
+  if (Number.isNaN(n)) return "ERR";
+  if (n >= 100 && n < 200) return "1xx";
+  if (n >= 200 && n < 300) return "2xx";
+  if (n >= 300 && n < 400) return "3xx";
+  if (n >= 400 && n < 500) return "4xx";
+  if (n >= 500 && n < 600) return "5xx";
+  return "ERR";
+}
+function hBadge(st) {
+  const cls = httpClassOf(st);
+  if (cls === "ERR") return `<span class="http-b h-na">${st ? esc(st) : 'N/A'}</span>`;
+  return `<span class="http-b h-${cls}" title="HTTP ${cls}">${Number(st)}</span>`;
 }
 function typePill(t) {
   const l = String(t || "").toLowerCase();
@@ -939,6 +965,18 @@ function renderReport() {
   document.getElementById('kBenign').textContent = ben;
   document.getElementById('kIoc').textContent = recs.length;
 
+  const hc = { '1xx': 0, '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, 'ERR': 0 };
+  cands.forEach(c => {
+    const st = ((c.evidence || {}).liveness || {}).http_status;
+    hc[httpClassOf(st)]++;
+  });
+  document.getElementById('hc1').textContent = hc['1xx'];
+  document.getElementById('hc2').textContent = hc['2xx'];
+  document.getElementById('hc3').textContent = hc['3xx'];
+  document.getElementById('hc4').textContent = hc['4xx'];
+  document.getElementById('hc5').textContent = hc['5xx'];
+  document.getElementById('hcE').textContent = hc['ERR'];
+
   renderCharts(cands);
   renderIocs();
   renderCandidates();
@@ -968,6 +1006,12 @@ function setFilter(f, btn) {
   if (btn) btn.classList.add('active');
   renderCandidates();
 }
+function setHttpFilter(hf, btn) {
+  currentHttpFilter = hf;
+  document.querySelectorAll('.http-pill-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderCandidates();
+}
 
 function toggleSort(key) {
   if (sortKey === key) sortAsc = !sortAsc; else { sortKey = key; sortAsc = false; }
@@ -979,8 +1023,10 @@ function renderCandidates() {
   const q = (document.getElementById('candSearch').value || '').trim().toLowerCase();
   const indexed = (currentData.candidates || []).map((c, idx) => ({c, idx})).filter(({c}) => {
     const mv = currentFilter === 'all' || String(c.label||'').toLowerCase() === currentFilter;
+    const st = ((c.evidence || {}).liveness || {}).http_status;
+    const mh = currentHttpFilter === 'all' || httpClassOf(st) === currentHttpFilter;
     const mt = !q || String(c.domain||'').toLowerCase().includes(q) || String((c.evidence||{}).resolved_ip||'').toLowerCase().includes(q);
-    return mv && mt;
+    return mv && mh && mt;
   });
 
   indexed.sort((a, b) => {
