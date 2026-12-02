@@ -1,9 +1,11 @@
 """
-web_dashboard.py - หน้าเว็บ SOC Dashboard แบบครบจบในตัวเดียว (ไม่ต้องลงไลบรารีเพิ่ม)
-- พิมพ์ชื่อเว็บไหนก็ได้แล้วกดปุ่มสแกนได้ทันทีจากหน้าเว็บ (ดู Log สด ๆ ได้)
-- สลับดูและลบประวัติผลสแกนเก่าในโฟลเดอร์ data/ ได้ใน 1 คลิก
-- กดปุ่มเช็ก HTTP 200 / ตัด 404 (check_live.py) จากหน้าเว็บได้ทันที
-- ดูตาราง IOC, คัดลอก Blocklist, ค้นหากรองข้อมูล และดูรูป Screenshot ได้ในหน้าเดียว
+web_dashboard.py (v3 SOC Command Center) - หน้าเว็บ SOC Dashboard ระดับมืออาชีพ (ไม่ต้องลงไลบรารีเพิ่ม)
+ฟีเจอร์ครบจบในหน้าเดียว:
+- พิมพ์ชื่อเว็บสแกนใหม่, กดปุ่ม Quick-Scan แบรนด์ไทย หรือกดสแกน Batch (targets.txt) จากหน้าเว็บได้ทันที
+- กราฟสรุปผลแบบ SVG (Donut สัดส่วนความเสี่ยง + Bar Chart แหล่งที่ตรวจพบ + สถานะ HTTP) ทำงานได้แม้ไม่มีเน็ต
+- คลิกที่แถวโดเมนใดก็ได้เพื่อเปิด Forensic Inspector Drawer ดู score_breakdown, รายละเอียด 11 Providers, SSL, ML และรูป Screenshot
+- ดาวน์โหลดไฟล์ IOC CSV / Blocklist TXT / JSON เต็ม หรือพิมพ์เป็น PDF ได้จากปุ่มด้านบน
+- ค้นหาประวัติ, ลบประวัติรายไฟล์, เปลี่ยนธีมสี (Cyber Neon / Emerald Matrix / Light Projector) และแจ้งเตือนแบบ Toast
 
 วิธีรัน:
     python web_dashboard.py
@@ -71,7 +73,7 @@ def _delete_report_and_companions(filename: str) -> List[str]:
     try:
         with open(fpath, "r", encoding="utf-8") as f:
             data = json.load(f)
-        ioc_exports = ((data.get("meta") or {}).get("ioc_exports") or {})
+        ioc_exports = (data.get("meta") or {}).get("ioc_exports") or {}
         if isinstance(ioc_exports, dict):
             for p in ioc_exports.values():
                 if isinstance(p, str) and p.strip():
@@ -81,7 +83,6 @@ def _delete_report_and_companions(filename: str) -> List[str]:
     except Exception:
         pass
 
-    # ถ้าเป็น live_results_xxx.json ให้ลบ live_results_xxx.csv คู่กันด้วยถ้ามี
     stem = os.path.splitext(os.path.basename(fpath))[0]
     if stem.startswith("live_"):
         csv_comp = _safe_data_path(f"{stem}.csv")
@@ -192,8 +193,8 @@ def _run_background_cmd(cmd: List[str], task_type: str, target: str) -> bool:
             for line in proc.stdout:
                 with _JOB_LOCK:
                     _JOB_STATE["logs"].append(line.rstrip("\r\n"))
-                    if len(_JOB_STATE["logs"]) > 400:
-                        _JOB_STATE["logs"] = _JOB_STATE["logs"][-400:]
+                    if len(_JOB_STATE["logs"]) > 450:
+                        _JOB_STATE["logs"] = _JOB_STATE["logs"][-450:]
             rc = proc.wait()
             with _JOB_LOCK:
                 _JOB_STATE["exit_code"] = rc
@@ -211,26 +212,70 @@ def _run_background_cmd(cmd: List[str], task_type: str, target: str) -> bool:
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="th">
+<html lang="th" data-theme="neon">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>SOC Phishing & IOC Live Dashboard</title>
+<title>SOC Phishing & IOC Command Center</title>
 <style>
-  :root {
-    --bg: #070b18;
+  :root, [data-theme="neon"] {
+    --bg: #060a16;
+    --bg-g1: rgba(56, 189, 248, 0.18);
+    --bg-g2: rgba(168, 85, 247, 0.18);
+    --bg-g3: rgba(16, 185, 129, 0.12);
+    --aside: rgba(9, 14, 29, 0.94);
     --panel: rgba(15, 23, 42, 0.86);
     --panel2: rgba(30, 41, 59, 0.78);
-    --border: rgba(148, 163, 184, 0.16);
+    --border: rgba(148, 163, 184, 0.17);
     --text: #f1f5f9;
     --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #a78bfa;
     --red: #fb7185;
     --amber: #fbbf24;
     --green: #34d399;
     --cyan: #38bdf8;
-    --violet: #a78bfa;
     --pink: #f472b6;
   }
+  [data-theme="matrix"] {
+    --bg: #030b08;
+    --bg-g1: rgba(16, 185, 129, 0.20);
+    --bg-g2: rgba(6, 182, 212, 0.14);
+    --bg-g3: rgba(34, 197, 94, 0.10);
+    --aside: rgba(4, 15, 11, 0.95);
+    --panel: rgba(6, 22, 17, 0.88);
+    --panel2: rgba(12, 36, 28, 0.80);
+    --border: rgba(52, 211, 153, 0.22);
+    --text: #ecfdf5;
+    --muted: #6ee7b7;
+    --accent: #34d399;
+    --accent2: #22d3ee;
+    --red: #fb7185;
+    --amber: #facc15;
+    --green: #4ade80;
+    --cyan: #22d3ee;
+    --pink: #f472b6;
+  }
+  [data-theme="light"] {
+    --bg: #f1f5f9;
+    --bg-g1: rgba(59, 130, 246, 0.10);
+    --bg-g2: rgba(139, 92, 246, 0.10);
+    --bg-g3: rgba(16, 185, 129, 0.08);
+    --aside: #ffffff;
+    --panel: #ffffff;
+    --panel2: #f8fafc;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #2563eb;
+    --accent2: #7c3aed;
+    --red: #dc2626;
+    --amber: #d97706;
+    --green: #059669;
+    --cyan: #0284c7;
+    --pink: #db2777;
+  }
+
   * { box-sizing: border-box; }
   body {
     margin: 0;
@@ -238,202 +283,265 @@ HTML_PAGE = r"""<!DOCTYPE html>
     color: var(--text);
     background-color: var(--bg);
     background-image:
-      radial-gradient(circle at 12% 10%, rgba(56, 189, 248, 0.16), transparent 34%),
-      radial-gradient(circle at 88% 12%, rgba(167, 139, 250, 0.16), transparent 36%),
-      radial-gradient(circle at 50% 95%, rgba(52, 211, 153, 0.10), transparent 40%);
+      radial-gradient(circle at 12% 10%, var(--bg-g1), transparent 34%),
+      radial-gradient(circle at 88% 12%, var(--bg-g2), transparent 36%),
+      radial-gradient(circle at 50% 96%, var(--bg-g3), transparent 40%);
     background-attachment: fixed;
+    transition: background-color 0.2s, color 0.2s;
   }
-  ::-webkit-scrollbar { width: 8px; height: 8px; }
-  ::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.6); }
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.45); border-radius: 999px; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(56, 189, 248, 0.65); }
 
-  .layout { display: grid; grid-template-columns: 320px 1fr; min-height: 100vh; }
+  .layout { display: grid; grid-template-columns: 330px 1fr; min-height: 100vh; }
   aside {
-    background: rgba(10, 15, 30, 0.92);
-    backdrop-filter: blur(12px);
+    background: var(--aside); backdrop-filter: blur(14px);
     border-right: 1px solid var(--border);
-    padding: 18px 14px;
-    display: flex; flex-direction: column; gap: 14px;
+    padding: 16px 14px; display: flex; flex-direction: column; gap: 13px;
     max-height: 100vh; position: sticky; top: 0; overflow-y: auto;
   }
+  .brand-row { display: flex; justify-content: space-between; align-items: center; }
   .logo {
-    font-size: 19px; font-weight: 800; letter-spacing: -0.3px;
-    display: flex; align-items: center; gap: 9px;
-    background: linear-gradient(90deg, #38bdf8, #a78bfa, #f472b6);
+    font-size: 18px; font-weight: 800; letter-spacing: -0.3px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2), var(--pink));
     -webkit-background-clip: text; -webkit-text-fill-color: transparent;
   }
-  .scan-box {
-    background: linear-gradient(145deg, rgba(30, 41, 59, 0.85), rgba(15, 23, 42, 0.9));
-    border: 1px solid rgba(56, 189, 248, 0.28);
-    border-radius: 14px; padding: 13px;
-    display: flex; flex-direction: column; gap: 9px;
-    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  .theme-pills { display: flex; gap: 4px; }
+  .theme-dot {
+    width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--border);
+    cursor: pointer; padding: 0;
   }
-  .scan-box label { font-size: 12px; color: #bae6fd; font-weight: 600; }
+  .td-neon { background: linear-gradient(135deg, #38bdf8, #a855f7); }
+  .td-matrix { background: linear-gradient(135deg, #10b981, #06b6d4); }
+  .td-light { background: linear-gradient(135deg, #ffffff, #cbd5e1); }
+
+  .scan-box {
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .scan-box label { font-size: 12px; color: var(--accent); font-weight: 700; }
   input[type="text"] {
-    width: 100%; background: rgba(2, 6, 23, 0.78); color: var(--text);
-    border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px;
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
     font-size: 13px; outline: none; transition: 0.18s;
   }
-  input[type="text"]:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18); }
+  input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16); }
+
+  .quick-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .q-chip {
+    font-size: 10px; padding: 3px 7px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.28);
+    color: var(--accent); cursor: pointer; font-weight: 600;
+  }
+  .q-chip:hover { background: rgba(56, 189, 248, 0.25); }
 
   button {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 9px; padding: 8px 13px; font-size: 12px; font-weight: 600;
-    cursor: pointer; transition: all 0.18s ease;
+    border-radius: 9px; padding: 7px 12px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.16s ease;
   }
-  button:hover:not(:disabled) { transform: translateY(-1px); border-color: rgba(148,163,184,0.45); }
+  button:hover:not(:disabled) { transform: translateY(-1px); border-color: var(--accent); }
   button.primary {
     background: linear-gradient(135deg, #2563eb, #7c3aed);
     border-color: rgba(139, 92, 246, 0.6); color: #fff;
     box-shadow: 0 4px 16px rgba(99, 102, 241, 0.35);
   }
-  button.primary:hover:not(:disabled) { filter: brightness(1.1); }
+  button.batch-btn {
+    background: linear-gradient(135deg, #0284c7, #0ea5e9);
+    border-color: rgba(56, 189, 248, 0.5); color: #fff;
+  }
   button.success {
     background: linear-gradient(135deg, #059669, #10b981);
     border-color: rgba(52, 211, 153, 0.6); color: #fff;
-    box-shadow: 0 4px 14px rgba(16, 185, 129, 0.28);
-  }
-  button.danger {
-    background: linear-gradient(135deg, #be123c, #e11d48);
-    border-color: rgba(251, 113, 133, 0.55); color: #fff;
   }
   button.danger-soft {
-    background: rgba(244, 63, 94, 0.14); border-color: rgba(244, 63, 94, 0.38); color: #fda4af;
+    background: rgba(244, 63, 94, 0.14); border-color: rgba(244, 63, 94, 0.38); color: var(--red);
   }
   button.danger-soft:hover:not(:disabled) { background: rgba(244, 63, 94, 0.28); color: #fff; }
   button.filter-btn.active {
-    background: linear-gradient(135deg, #0284c7, #6366f1); border-color: #38bdf8; color: #fff;
+    background: linear-gradient(135deg, #2563eb, #7c3aed); border-color: transparent; color: #fff;
   }
   button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 
-  .hist-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #cbd5e1; font-weight: 700; }
-  .hist-list { display: flex; flex-direction: column; gap: 7px; }
+  .hist-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); font-weight: 700; }
+  .hist-list { display: flex; flex-direction: column; gap: 6px; }
   .hist-item {
-    background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border); border-radius: 11px;
-    padding: 9px 10px; cursor: pointer; transition: all 0.16s ease;
-    position: relative;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
+    padding: 9px 10px; cursor: pointer; transition: all 0.15s ease;
   }
-  .hist-item:hover { background: rgba(56, 189, 248, 0.10); border-color: rgba(56, 189, 248, 0.42); }
+  .hist-item:hover { border-color: var(--accent); }
   .hist-item.active {
-    background: linear-gradient(135deg, rgba(37, 99, 235, 0.25), rgba(124, 58, 237, 0.22));
-    border-color: #60a5fa; box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.35);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.22), rgba(124, 58, 237, 0.18));
+    border-color: var(--accent);
   }
   .hist-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-  .hist-brand { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hist-brand { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hist-meta { font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; justify-content: space-between; }
   .pill-live {
-    background: linear-gradient(135deg, rgba(16,185,129,0.28), rgba(6,182,212,0.25));
-    border: 1px solid rgba(52,211,153,0.45); color: #6ee7b7;
-    font-size: 10px; padding: 1px 6px; border-radius: 999px; flex-shrink: 0;
+    background: rgba(16,185,129,0.22); border: 1px solid rgba(52,211,153,0.45);
+    color: var(--green); font-size: 10px; padding: 1px 6px; border-radius: 999px; flex-shrink: 0;
   }
-  .del-icon {
-    background: transparent; border: none; color: #94a3b8; padding: 2px 5px;
-    border-radius: 6px; font-size: 13px; flex-shrink: 0;
-  }
-  .del-icon:hover { background: rgba(244, 63, 94, 0.25); color: #fda4af; transform: none; }
+  .del-icon { background: transparent; border: none; color: var(--muted); padding: 2px 5px; font-size: 13px; }
+  .del-icon:hover { background: rgba(244,63,94,0.22); color: var(--red); transform: none; }
 
-  main { padding: 22px 26px 60px; overflow-x: hidden; }
+  main { padding: 20px 24px 60px; overflow-x: hidden; }
   .topbar {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 12px; margin-bottom: 18px;
-    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
-    padding: 16px 20px; backdrop-filter: blur(10px);
+    gap: 12px; margin-bottom: 16px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 16px; padding: 15px 18px;
   }
-  h1 {
-    margin: 0; font-size: 22px;
-    background: linear-gradient(90deg, #f8fafc, #7dd3fc);
-    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-  }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  h1 { margin: 0; font-size: 21px; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
 
   .log-box {
-    display: none; background: rgba(2, 6, 23, 0.92); border: 1px solid rgba(56, 189, 248, 0.4);
-    border-radius: 14px; padding: 12px 15px; margin-bottom: 18px;
-    box-shadow: 0 8px 28px rgba(2, 6, 23, 0.5);
+    display: none; background: #020617; color: #e2e8f0; border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 14px; padding: 12px 15px; margin-bottom: 16px;
   }
-  .log-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--cyan); margin-bottom: 8px; font-weight: 700; }
-  pre#logOut {
-    margin: 0; max-height: 220px; overflow-y: auto; font-family: Consolas, monospace;
-    font-size: 12px; color: #cbd5e1; white-space: pre-wrap;
-  }
+  .log-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #38bdf8; margin-bottom: 8px; font-weight: 700; }
+  pre#logOut { margin: 0; max-height: 210px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
 
-  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 13px; margin-bottom: 20px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
   .kpi {
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
-    padding: 15px 18px; position: relative; overflow: hidden;
-    backdrop-filter: blur(10px); transition: transform 0.16s ease;
+    padding: 14px 16px; position: relative; overflow: hidden;
   }
-  .kpi:hover { transform: translateY(-2px); }
   .kpi::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; }
-  .kpi-total::before { background: linear-gradient(90deg, #38bdf8, #818cf8); }
-  .kpi-phish::before { background: linear-gradient(90deg, #f43f5e, #fb7185); }
-  .kpi-susp::before  { background: linear-gradient(90deg, #f59e0b, #fde047); }
-  .kpi-benign::before{ background: linear-gradient(90deg, #10b981, #34d399); }
-  .kpi-ioc::before   { background: linear-gradient(90deg, #06b6d4, #a855f7); }
-  .kpi-l { font-size: 11px; color: var(--muted); text-transform: uppercase; font-weight: 700; letter-spacing: 0.4px; }
-  .kpi-v { font-size: 28px; font-weight: 800; margin-top: 5px; }
-  .c-red { color: var(--red); } .c-amber { color: var(--amber); } .c-green { color: var(--green); } .c-cyan { color: var(--cyan); } .c-violet { color: var(--violet); }
+  .k1::before { background: linear-gradient(90deg, #38bdf8, #818cf8); }
+  .k2::before { background: linear-gradient(90deg, #f43f5e, #fb7185); }
+  .k3::before { background: linear-gradient(90deg, #f59e0b, #fde047); }
+  .k4::before { background: linear-gradient(90deg, #10b981, #34d399); }
+  .k5::before { background: linear-gradient(90deg, #06b6d4, #a855f7); }
+  .kpi-l { font-size: 11px; color: var(--muted); text-transform: uppercase; font-weight: 700; }
+  .kpi-v { font-size: 27px; font-weight: 800; margin-top: 4px; }
+  .c-red { color: var(--red); } .c-amber { color: var(--amber); } .c-green { color: var(--green); } .c-cyan { color: var(--cyan); }
+
+  .charts-grid { display: grid; grid-template-columns: 320px 1fr; gap: 14px; margin-bottom: 18px; }
+  .chart-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+    padding: 16px 18px;
+  }
+  .chart-title { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .donut-wrap { display: flex; align-items: center; gap: 16px; }
+  .legend { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+  .leg-row { display: flex; align-items: center; gap: 7px; }
+  .leg-dot { width: 10px; height: 10px; border-radius: 3px; }
+  .bars { display: flex; flex-direction: column; gap: 9px; }
+  .bar-row { display: grid; grid-template-columns: 150px 1fr 38px; align-items: center; gap: 10px; font-size: 12px; }
+  .bar-track { height: 9px; background: rgba(148,163,184,0.16); border-radius: 999px; overflow: hidden; }
+  .bar-val { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
 
   .panel {
     background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
-    padding: 18px 20px; margin-bottom: 20px; backdrop-filter: blur(10px);
-    box-shadow: 0 10px 30px rgba(2, 6, 23, 0.35);
+    padding: 16px 18px; margin-bottom: 18px;
   }
-  .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
   h2 { margin: 0; font-size: 16px; font-weight: 700; }
-  .search-mini { width: 220px !important; padding: 6px 10px !important; font-size: 12px !important; }
+  .search-mini { width: 210px !important; padding: 6px 10px !important; font-size: 12px !important; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
-  th { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.3px; background: rgba(15,23,42,0.55); white-space: nowrap; }
-  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+  th { font-size: 11px; color: var(--muted); text-transform: uppercase; background: rgba(148,163,184,0.06); white-space: nowrap; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--accent); }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr:hover td { background: rgba(56, 189, 248, 0.07); }
   .mono { font-family: Consolas, monospace; font-size: 12px; word-break: break-all; }
 
   .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
-  .b-phish { background: rgba(244,63,94,0.2); color: #fda4af; border: 1px solid rgba(251,113,133,0.55); }
-  .b-susp  { background: rgba(245,158,11,0.2); color: #fde68a; border: 1px solid rgba(251,191,36,0.55); }
-  .b-benign{ background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.45); }
-
+  .b-phish { background: rgba(244,63,94,0.18); color: var(--red); border: 1px solid rgba(251,113,133,0.5); }
+  .b-susp  { background: rgba(245,158,11,0.18); color: var(--amber); border: 1px solid rgba(251,191,36,0.5); }
+  .b-benign{ background: rgba(16,185,129,0.16); color: var(--green); border: 1px solid rgba(52,211,153,0.45); }
   .http-b { padding: 2px 7px; border-radius: 6px; font-family: Consolas, monospace; font-size: 11px; font-weight: 700; }
-  .h-ok  { background: rgba(16,185,129,0.22); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.35); }
-  .h-err { background: rgba(244,63,94,0.22); color: #fda4af; border: 1px solid rgba(251,113,133,0.35); }
+  .h-ok  { background: rgba(16,185,129,0.20); color: var(--green); }
+  .h-err { background: rgba(244,63,94,0.20); color: var(--red); }
   .h-na  { background: rgba(148,163,184,0.16); color: var(--muted); }
-
-  .tag { padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; white-space: nowrap; border: 1px solid var(--border); background: var(--panel2); color: #e2e8f0; }
-  .t-domain { background: rgba(56,189,248,0.16); border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
-  .t-url    { background: rgba(167,139,250,0.16); border-color: rgba(167,139,250,0.45); color: #c4b5fd; }
-  .t-ip     { background: rgba(251,191,36,0.16); border-color: rgba(251,191,36,0.45); color: #fde68a; }
-  .t-ssl    { background: rgba(244,114,182,0.16); border-color: rgba(244,114,182,0.45); color: #f9a8d4; }
-  .t-fav    { background: rgba(45,212,191,0.16); border-color: rgba(45,212,191,0.45); color: #5eead4; }
-
-  .score-wrap { display: flex; align-items: center; gap: 7px; min-width: 105px; }
-  .score-bar { flex: 1; height: 6px; background: rgba(148,163,184,0.18); border-radius: 999px; overflow: hidden; }
+  .tag { padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; white-space: nowrap; border: 1px solid var(--border); background: var(--panel2); }
+  .t-domain { background: rgba(56,189,248,0.15); border-color: rgba(56,189,248,0.45); color: var(--cyan); }
+  .t-url    { background: rgba(167,139,250,0.15); border-color: rgba(167,139,250,0.45); color: var(--accent2); }
+  .t-ip     { background: rgba(251,191,36,0.15); border-color: rgba(251,191,36,0.45); color: var(--amber); }
+  .t-ssl    { background: rgba(244,114,182,0.15); border-color: rgba(244,114,182,0.45); color: var(--pink); }
+  .t-fav    { background: rgba(45,212,191,0.15); border-color: rgba(45,212,191,0.45); color: var(--green); }
+  .score-wrap { display: flex; align-items: center; gap: 7px; min-width: 100px; }
+  .score-bar { flex: 1; height: 6px; background: rgba(148,163,184,0.2); border-radius: 999px; overflow: hidden; }
   .score-fill { height: 100%; border-radius: 999px; }
+  .thumb { width: 74px; height: 46px; object-fit: cover; border-radius: 6px; border: 1px solid var(--accent); cursor: pointer; }
+  .empty { text-align: center; color: var(--muted); padding: 24px; font-size: 13px; }
 
-  .thumb { width: 78px; height: 48px; object-fit: cover; border-radius: 7px; border: 1px solid rgba(56,189,248,0.4); cursor: pointer; }
-  .modal { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.88); backdrop-filter: blur(4px); z-index: 999; align-items: center; justify-content: center; padding: 20px; }
-  .modal img { max-width: 95%; max-height: 86vh; border-radius: 12px; border: 1px solid rgba(56,189,248,0.45); box-shadow: 0 20px 60px rgba(0,0,0,0.7); }
-  .empty { text-align: center; color: var(--muted); padding: 26px; font-size: 13px; }
+  /* Forensic Inspector Drawer */
+  .drawer-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.65);
+    backdrop-filter: blur(3px); z-index: 900; justify-content: flex-end;
+  }
+  .drawer {
+    width: min(560px, 95vw); height: 100vh; background: var(--aside);
+    border-left: 1px solid var(--border); padding: 20px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 14px;
+    box-shadow: -12px 0 40px rgba(0,0,0,0.5);
+  }
+  .drawer-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  .d-section { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .d-title { font-size: 12px; font-weight: 700; color: var(--accent); text-transform: uppercase; margin-bottom: 8px; }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
+  .kv-box { background: var(--panel2); border-radius: 8px; padding: 7px 9px; }
+  .kv-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .kv-v { font-weight: 700; margin-top: 2px; word-break: break-all; }
+  .prov-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .prov-pill { font-size: 11px; padding: 3px 8px; border-radius: 8px; border: 1px solid var(--border); }
+  .p-hit { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.55); color: var(--red); font-weight: 700; }
+  .p-ok  { background: rgba(16,185,129,0.12); border-color: rgba(52,211,153,0.35); color: var(--green); }
+  .drawer-shot { width: 100%; border-radius: 10px; border: 1px solid var(--border); cursor: pointer; }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 22px; right: 22px; z-index: 1200;
+    background: linear-gradient(135deg, #0f172a, #1e293b); color: #f8fafc;
+    border: 1px solid var(--accent); border-radius: 11px; padding: 11px 16px;
+    font-size: 13px; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    opacity: 0; pointer-events: none; transform: translateY(10px); transition: 0.22s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .modal { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.9); z-index: 1100; align-items: center; justify-content: center; padding: 20px; }
+  .modal img { max-width: 95%; max-height: 88vh; border-radius: 12px; border: 1px solid var(--accent); }
+
+  @media (max-width: 1050px) { .charts-grid { grid-template-columns: 1fr; } }
   @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } aside { max-height: none; position: static; } }
+  @media print { aside, .actions, .log-box, .search-mini { display: none !important; } .layout { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <div class="layout">
   <aside>
-    <div class="logo">🛡️ SOC Phishing UI</div>
+    <div class="brand-row">
+      <div class="logo">🛡️ SOC Command Center</div>
+      <div class="theme-pills" title="สลับธีมสี">
+        <button class="theme-dot td-neon" onclick="setTheme('neon')" title="Cyber Neon"></button>
+        <button class="theme-dot td-matrix" onclick="setTheme('matrix')" title="Emerald Matrix"></button>
+        <button class="theme-dot td-light" onclick="setTheme('light')" title="Light Projector"></button>
+      </div>
+    </div>
+
     <div class="scan-box">
-      <label for="domainInput">🔍 สแกนเว็บใหม่ (พิมพ์ชื่อเว็บไหนก็ได้)</label>
+      <label for="domainInput">🔍 สแกนเว็บใหม่ (พิมพ์หรือคลิกด้านล่าง)</label>
       <input id="domainInput" type="text" placeholder="เช่น kasikornbank.com, shopee.co.th" />
+      <div class="quick-chips">
+        <span class="q-chip" onclick="quickScan('kasikornbank.com')">KBank</span>
+        <span class="q-chip" onclick="quickScan('scb.co.th')">SCB</span>
+        <span class="q-chip" onclick="quickScan('krungthai.com')">KTB</span>
+        <span class="q-chip" onclick="quickScan('shopee.co.th')">Shopee</span>
+        <span class="q-chip" onclick="quickScan('bitkub.com')">Bitkub</span>
+        <span class="q-chip" onclick="quickScan('netflix.com')">Netflix</span>
+      </div>
       <button id="scanBtn" class="primary" onclick="startScan()">🚀 เริ่มสแกนทันที</button>
+      <button id="batchBtn" class="batch-btn" onclick="startBatch()">📦 สแกน Batch (targets.txt)</button>
     </div>
 
     <div class="hist-head">
-      <span>🕒 ประวัติการสแกน (ดู/ลบย้อนหลัง)</span>
+      <span>🕒 ประวัติการสแกน</span>
       <button onclick="loadHistory()" style="padding:3px 9px;font-size:11px;">รีเฟรช</button>
     </div>
+    <input id="histSearch" type="text" placeholder="ค้นหาประวัติ..." oninput="renderHistory()" style="padding:6px 9px;font-size:12px;" />
     <div id="histList" class="hist-list"><div class="empty">กำลังโหลด...</div></div>
   </aside>
 
@@ -441,12 +549,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="topbar">
       <div>
         <h1 id="pageTitle">เลือกประวัติทางซ้าย หรือพิมพ์เว็บเพื่อเริ่มสแกน</h1>
-        <div id="pageSub" class="sub">ข้อมูลทั้งหมดดึงจากโฟลเดอร์ data/ อัตโนมัติ</div>
+        <div id="pageSub" class="sub">คลิกที่แถวโดเมนใดก็ได้เพื่อเปิด Forensic Inspector ดูคะแนนและหลักฐานเชิงลึก</div>
       </div>
       <div class="actions">
-        <button id="liveBtn" class="success" onclick="runCheckLive()" disabled>✅ เช็ก HTTP 200 / ตัด 404</button>
-        <button id="copyBtn" onclick="copyBlocklist()" disabled>📋 คัดลอก Blocklist</button>
-        <button id="delCurBtn" class="danger-soft" onclick="deleteReport(currentFile)" disabled>🗑️ ลบไฟล์นี้</button>
+        <button id="liveBtn" class="success" onclick="runCheckLive()" disabled>✅ เช็ก 200 / ตัด 404</button>
+        <button id="copyBtn" onclick="copyBlocklist()" disabled>📋 Blocklist</button>
+        <button id="dlCsvBtn" onclick="downloadFile('csv')" disabled>⬇️ CSV</button>
+        <button id="dlTxtBtn" onclick="downloadFile('txt')" disabled>⬇️ TXT</button>
+        <button id="dlJsonBtn" onclick="downloadFile('json')" disabled>⬇️ JSON</button>
+        <button onclick="window.print()">🖨️ PDF</button>
+        <button id="delCurBtn" class="danger-soft" onclick="deleteReport(currentFile)" disabled>🗑️ ลบ</button>
       </div>
     </div>
 
@@ -459,11 +571,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="kpi-grid">
-      <div class="kpi kpi-total"><div class="kpi-l">ประเมินแล้ว</div><div id="kTotal" class="kpi-v">-</div></div>
-      <div class="kpi kpi-phish"><div class="kpi-l">🚨 Phishing</div><div id="kPhish" class="kpi-v c-red">-</div></div>
-      <div class="kpi kpi-susp"><div class="kpi-l">⚠️ Suspicious</div><div id="kSusp" class="kpi-v c-amber">-</div></div>
-      <div class="kpi kpi-benign"><div class="kpi-l">✅ Benign</div><div id="kBenign" class="kpi-v c-green">-</div></div>
-      <div class="kpi kpi-ioc"><div class="kpi-l">🎯 IOCs</div><div id="kIoc" class="kpi-v c-cyan">-</div></div>
+      <div class="kpi k1"><div class="kpi-l">ประเมินแล้ว</div><div id="kTotal" class="kpi-v">-</div></div>
+      <div class="kpi k2"><div class="kpi-l">🚨 Phishing</div><div id="kPhish" class="kpi-v c-red">-</div></div>
+      <div class="kpi k3"><div class="kpi-l">⚠️ Suspicious</div><div id="kSusp" class="kpi-v c-amber">-</div></div>
+      <div class="kpi k4"><div class="kpi-l">✅ Benign</div><div id="kBenign" class="kpi-v c-green">-</div></div>
+      <div class="kpi k5"><div class="kpi-l">🎯 IOCs</div><div id="kIoc" class="kpi-v c-cyan">-</div></div>
+    </div>
+
+    <div class="charts-grid">
+      <div class="chart-card">
+        <div class="chart-title">📊 สัดส่วนระดับความเสี่ยง</div>
+        <div id="donutBox" class="donut-wrap"><div class="empty">รอข้อมูล...</div></div>
+      </div>
+      <div class="chart-card">
+        <div class="chart-title">🛰️ แหล่งที่มาของโดเมนที่ตรวจพบ (Discovery Sources)</div>
+        <div id="sourceBars" class="bars"><div class="empty">รอข้อมูล...</div></div>
+      </div>
     </div>
 
     <section class="panel">
@@ -486,7 +609,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="panel">
       <div class="panel-head">
-        <h2 id="candTitle">📋 โดเมนทั้งหมดที่ประเมิน</h2>
+        <h2 id="candTitle">📋 โดเมนทั้งหมดที่ประเมิน (คลิกแถวเพื่อดูรายละเอียด)</h2>
         <div class="actions">
           <input id="candSearch" class="search-mini" type="text" placeholder="ค้นหาโดเมน / IP..." oninput="renderCandidates()" />
           <button class="filter-btn active" onclick="setFilter('all', this)">ทั้งหมด</button>
@@ -499,8 +622,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <table>
           <thead>
             <tr>
-              <th>โดเมน (Defanged)</th><th>ผลประเมิน</th><th>คะแนน</th><th>HTTP</th>
-              <th>IP</th><th>อายุโดเมน</th><th>ที่มา</th><th>Reputation</th><th>รูป</th>
+              <th class="sortable" onclick="toggleSort('domain')">โดเมน (Defanged) ↕</th>
+              <th>ผลประเมิน</th>
+              <th class="sortable" onclick="toggleSort('score')">คะแนน ↕</th>
+              <th>HTTP</th><th>IP</th>
+              <th class="sortable" onclick="toggleSort('age')">อายุโดเมน ↕</th>
+              <th>ที่มา</th><th>Reputation</th><th>รูป</th>
             </tr>
           </thead>
           <tbody id="candBody"><tr><td colspan="9" class="empty">ยังไม่ได้เลือกไฟล์</td></tr></tbody>
@@ -510,19 +637,53 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </main>
 </div>
 
+<!-- Forensic Inspector Slide-over Drawer -->
+<div id="drawerBg" class="drawer-backdrop" onclick="closeDrawer(event)">
+  <div class="drawer" onclick="event.stopPropagation()">
+    <div class="drawer-head">
+      <div>
+        <div id="dDomain" class="mono" style="font-size:16px;font-weight:800;"></div>
+        <div id="dBadges" style="margin-top:6px;display:flex;gap:8px;align-items:center;"></div>
+      </div>
+      <button onclick="document.getElementById('drawerBg').style.display='none'">✕ ปิด</button>
+    </div>
+    <div id="drawerContent" style="display:flex;flex-direction:column;gap:12px;"></div>
+  </div>
+</div>
+
 <div id="imgModal" class="modal" onclick="this.style.display='none'">
   <img id="modalImg" src="" alt="Screenshot" />
 </div>
+<div id="toast" class="toast"></div>
 
 <script>
+let historyList = [];
 let currentFile = "";
 let currentData = null;
 let currentFilter = "all";
+let sortKey = "score";
+let sortAsc = false;
 let pollTimer = null;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 }
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2800);
+}
+function setTheme(name) {
+  document.documentElement.setAttribute('data-theme', name);
+  localStorage.setItem('soc_theme', name);
+  showToast(`เปลี่ยนธีมเป็น ${name.toUpperCase()} แล้ว`);
+}
+(function initTheme() {
+  const saved = localStorage.getItem('soc_theme');
+  if (saved) document.documentElement.setAttribute('data-theme', saved);
+})();
+
 function vBadge(v) {
   const l = String(v || "").toLowerCase();
   if (l === "phishing") return '<span class="badge b-phish">🚨 Phishing</span>';
@@ -547,14 +708,53 @@ function scoreBar(sc) {
   return `<div class="score-wrap"><div class="score-bar"><div class="score-fill" style="width:${v}%;background:${col};"></div></div><strong>${v}</strong></div>`;
 }
 
+function renderCharts(cands) {
+  const ph = cands.filter(c => String(c.label||'').toLowerCase() === 'phishing').length;
+  const su = cands.filter(c => String(c.label||'').toLowerCase() === 'suspicious').length;
+  const be = cands.filter(c => String(c.label||'').toLowerCase() === 'benign').length;
+  const tot = Math.max(1, ph + su + be);
+  const r = 42, circ = 2 * Math.PI * r;
+  const pLen = (ph / tot) * circ;
+  const sLen = (su / tot) * circ;
+  const bLen = (be / tot) * circ;
+
+  document.getElementById('donutBox').innerHTML = `
+    <svg width="114" height="114" viewBox="0 0 114 114">
+      <circle cx="57" cy="57" r="${r}" fill="none" stroke="rgba(148,163,184,0.15)" stroke-width="13" />
+      <circle cx="57" cy="57" r="${r}" fill="none" stroke="#34d399" stroke-width="13"
+        stroke-dasharray="${bLen} ${circ}" stroke-dashoffset="0" transform="rotate(-90 57 57)" />
+      <circle cx="57" cy="57" r="${r}" fill="none" stroke="#fbbf24" stroke-width="13"
+        stroke-dasharray="${sLen} ${circ}" stroke-dashoffset="${-bLen}" transform="rotate(-90 57 57)" />
+      <circle cx="57" cy="57" r="${r}" fill="none" stroke="#fb7185" stroke-width="13"
+        stroke-dasharray="${pLen} ${circ}" stroke-dashoffset="${-(bLen+sLen)}" transform="rotate(-90 57 57)" />
+      <text x="57" y="54" text-anchor="middle" fill="currentColor" font-size="18" font-weight="800">${cands.length}</text>
+      <text x="57" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">DOMAINS</text>
+    </svg>
+    <div class="legend">
+      <div class="leg-row"><span class="leg-dot" style="background:#fb7185"></span>Phishing: <strong>${ph}</strong> (${Math.round(ph*100/tot)}%)</div>
+      <div class="leg-row"><span class="leg-dot" style="background:#fbbf24"></span>Suspicious: <strong>${su}</strong> (${Math.round(su*100/tot)}%)</div>
+      <div class="leg-row"><span class="leg-dot" style="background:#34d399"></span>Benign: <strong>${be}</strong> (${Math.round(be*100/tot)}%)</div>
+    </div>
+  `;
+
+  const counts = {};
+  cands.forEach(c => { const s = c.source || 'unknown'; counts[s] = (counts[s] || 0) + 1; });
+  const entries = Object.entries(counts).sort((a,b) => b[1] - a[1]).slice(0, 6);
+  const maxV = Math.max(1, ...entries.map(e => e[1]));
+  document.getElementById('sourceBars').innerHTML = entries.length ? entries.map(([k,v]) => `
+    <div class="bar-row">
+      <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(k)}</span>
+      <div class="bar-track"><div class="bar-val" style="width:${Math.round(v*100/maxV)}%"></div></div>
+      <strong style="text-align:right">${v}</strong>
+    </div>
+  `).join('') : '<div class="empty">ไม่มีข้อมูลแหล่งที่มา</div>';
+}
+
 function resetView() {
-  currentFile = "";
-  currentData = null;
+  currentFile = ""; currentData = null;
   document.getElementById('pageTitle').textContent = 'เลือกประวัติทางซ้าย หรือพิมพ์เว็บเพื่อเริ่มสแกน';
-  document.getElementById('pageSub').textContent = 'ข้อมูลทั้งหมดดึงจากโฟลเดอร์ data/ อัตโนมัติ';
-  document.getElementById('liveBtn').disabled = true;
-  document.getElementById('copyBtn').disabled = true;
-  document.getElementById('delCurBtn').disabled = true;
+  document.getElementById('pageSub').textContent = 'คลิกที่แถวโดเมนใดก็ได้เพื่อเปิด Forensic Inspector ดูคะแนนและหลักฐานเชิงลึก';
+  ['liveBtn','copyBtn','dlCsvBtn','dlTxtBtn','dlJsonBtn','delCurBtn'].forEach(id => document.getElementById(id).disabled = true);
   ['kTotal','kPhish','kSusp','kBenign','kIoc'].forEach(id => document.getElementById(id).textContent = '-');
   document.getElementById('iocBody').innerHTML = '<tr><td colspan="8" class="empty">ยังไม่ได้เลือกไฟล์</td></tr>';
   document.getElementById('candBody').innerHTML = '<tr><td colspan="9" class="empty">ยังไม่ได้เลือกไฟล์</td></tr>';
@@ -562,14 +762,26 @@ function resetView() {
 
 async function loadHistory(selectFirst = false) {
   const res = await fetch('/api/reports');
-  const list = await res.json();
-  const box = document.getElementById('histList');
-  if (!list.length) {
-    box.innerHTML = '<div class="empty">ยังไม่มีประวัติการสแกน พิมพ์ชื่อเว็บด้านบนเพื่อเริ่มได้เลย</div>';
+  historyList = await res.json();
+  renderHistory();
+  if (selectFirst && !currentFile && historyList.length) {
+    loadReport(historyList[0].filename);
+  } else if (!historyList.length) {
     resetView();
+  }
+}
+
+function renderHistory() {
+  const q = (document.getElementById('histSearch').value || '').trim().toLowerCase();
+  const filtered = historyList.filter(item =>
+    !q || item.brand.toLowerCase().includes(q) || item.filename.toLowerCase().includes(q)
+  );
+  const box = document.getElementById('histList');
+  if (!filtered.length) {
+    box.innerHTML = '<div class="empty">ไม่พบประวัติการสแกน</div>';
     return;
   }
-  box.innerHTML = list.map(item => `
+  box.innerHTML = filtered.map(item => `
     <div class="hist-item ${item.filename === currentFile ? 'active' : ''}" onclick="loadReport('${esc(item.filename)}')">
       <div class="hist-top">
         <div class="hist-brand">
@@ -584,25 +796,19 @@ async function loadHistory(selectFirst = false) {
       </div>
     </div>
   `).join('');
-  if (selectFirst && !currentFile) {
-    loadReport(list[0].filename);
-  }
 }
 
 async function deleteReport(filename) {
   if (!filename) return;
   if (!confirm(`ต้องการลบประวัติ "${filename}" (และไฟล์ CSV/TXT คู่กัน) ใช่ไหมครับ?`)) return;
   const res = await fetch('/api/delete', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({file: filename})
   });
   const data = await res.json();
-  if (!res.ok) return alert(data.error || 'ลบไฟล์ไม่สำเร็จ');
-  if (currentFile === filename) {
-    currentFile = "";
-    currentData = null;
-  }
+  if (!res.ok) return showToast(data.error || 'ลบไฟล์ไม่สำเร็จ');
+  showToast(`🗑️ ลบเรียบร้อย (${(data.deleted || []).length} ไฟล์)`);
+  if (currentFile === filename) { currentFile = ""; currentData = null; }
   await loadHistory(true);
 }
 
@@ -611,7 +817,7 @@ async function loadReport(filename) {
   const res = await fetch('/api/report?file=' + encodeURIComponent(filename));
   if (!res.ok) return;
   currentData = await res.json();
-  loadHistory(false);
+  renderHistory();
   renderReport();
 }
 
@@ -624,13 +830,12 @@ function renderReport() {
 
   document.getElementById('pageTitle').textContent = `🎯 ${d.brand || currentFile}`;
   document.getElementById('pageSub').textContent = `ไฟล์: ${currentFile} | URL: ${d.normalized_url || '-'}`;
-  document.getElementById('liveBtn').disabled = false;
-  document.getElementById('delCurBtn').disabled = false;
+  ['liveBtn','dlCsvBtn','dlTxtBtn','dlJsonBtn','delCurBtn'].forEach(id => document.getElementById(id).disabled = false);
   document.getElementById('copyBtn').disabled = !(iocs.domains && iocs.domains.length);
 
-  const phish = cands.filter(c => String(c.label || '').toLowerCase() === 'phishing').length;
-  const susp = cands.filter(c => String(c.label || '').toLowerCase() === 'suspicious').length;
-  const ben = cands.filter(c => String(c.label || '').toLowerCase() === 'benign').length;
+  const phish = cands.filter(c => String(c.label||'').toLowerCase() === 'phishing').length;
+  const susp  = cands.filter(c => String(c.label||'').toLowerCase() === 'suspicious').length;
+  const ben   = cands.filter(c => String(c.label||'').toLowerCase() === 'benign').length;
 
   document.getElementById('kTotal').textContent = cands.length;
   document.getElementById('kPhish').textContent = phish;
@@ -638,6 +843,7 @@ function renderReport() {
   document.getElementById('kBenign').textContent = ben;
   document.getElementById('kIoc').textContent = recs.length;
 
+  renderCharts(cands);
   renderIocs();
   renderCandidates();
 }
@@ -645,12 +851,8 @@ function renderReport() {
 function renderIocs() {
   if (!currentData) return;
   const q = (document.getElementById('iocSearch').value || '').trim().toLowerCase();
-  const recs = ((currentData.iocs || {}).records || []).filter(r => {
-    if (!q) return true;
-    return JSON.stringify(r).toLowerCase().includes(q);
-  });
-  const iocBody = document.getElementById('iocBody');
-  iocBody.innerHTML = recs.length ? recs.map(r => `
+  const recs = ((currentData.iocs || {}).records || []).filter(r => !q || JSON.stringify(r).toLowerCase().includes(q));
+  document.getElementById('iocBody').innerHTML = recs.length ? recs.map(r => `
     <tr>
       <td>${typePill(r.type)}</td>
       <td class="mono">${esc(r.defanged || r.indicator)}</td>
@@ -671,17 +873,30 @@ function setFilter(f, btn) {
   renderCandidates();
 }
 
+function toggleSort(key) {
+  if (sortKey === key) sortAsc = !sortAsc; else { sortKey = key; sortAsc = false; }
+  renderCandidates();
+}
+
 function renderCandidates() {
   if (!currentData) return;
   const q = (document.getElementById('candSearch').value || '').trim().toLowerCase();
-  const cands = (currentData.candidates || []).filter(c => {
-    const matchVerdict = currentFilter === 'all' || String(c.label || '').toLowerCase() === currentFilter;
-    const matchText = !q || String(c.domain || '').toLowerCase().includes(q) || String((c.evidence || {}).resolved_ip || '').toLowerCase().includes(q);
-    return matchVerdict && matchText;
+  const indexed = (currentData.candidates || []).map((c, idx) => ({c, idx})).filter(({c}) => {
+    const mv = currentFilter === 'all' || String(c.label||'').toLowerCase() === currentFilter;
+    const mt = !q || String(c.domain||'').toLowerCase().includes(q) || String((c.evidence||{}).resolved_ip||'').toLowerCase().includes(q);
+    return mv && mt;
   });
-  document.getElementById('candTitle').textContent = `📋 โดเมนที่ประเมิน (${cands.length} รายการ)`;
-  const body = document.getElementById('candBody');
-  body.innerHTML = cands.length ? cands.map(c => {
+
+  indexed.sort((a, b) => {
+    let va, vb;
+    if (sortKey === 'domain') { va = String(a.c.domain||''); vb = String(b.c.domain||''); return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va); }
+    if (sortKey === 'age') { va = Number((a.c.signals||{}).domain_age_days ?? -1); vb = Number((b.c.signals||{}).domain_age_days ?? -1); }
+    else { va = Number(a.c.score || 0); vb = Number(b.c.score || 0); }
+    return sortAsc ? va - vb : vb - va;
+  });
+
+  document.getElementById('candTitle').textContent = `📋 โดเมนที่ประเมิน (${indexed.length} รายการ — คลิกแถวเพื่อเจาะลึก)`;
+  document.getElementById('candBody').innerHTML = indexed.length ? indexed.map(({c, idx}) => {
     const dom = String(c.domain || '').replace(/\./g, '[.]');
     const ev = c.evidence || {};
     const sig = c.signals || {};
@@ -689,10 +904,10 @@ function renderCandidates() {
     const age = sig.domain_age_days !== null && sig.domain_age_days !== undefined ? `${sig.domain_age_days} วัน` : '-';
     const rep = (sig.reputation || []).join(', ') || '-';
     const shot = c._shot_data_uri
-      ? `<img class="thumb" src="${c._shot_data_uri}" onclick="openModal('${c._shot_data_uri}')" />`
+      ? `<img class="thumb" src="${c._shot_data_uri}" onclick="event.stopPropagation(); openModal('${c._shot_data_uri}')" />`
       : '-';
     return `
-      <tr>
+      <tr class="clickable" onclick="openInspector(${idx})">
         <td class="mono">${esc(dom)}</td>
         <td>${vBadge(c.label)}</td>
         <td>${scoreBar(c.score)}</td>
@@ -707,40 +922,120 @@ function renderCandidates() {
   }).join('') : '<tr><td colspan="9" class="empty">ไม่มีรายการในหมวดนี้</td></tr>';
 }
 
+function openInspector(idx) {
+  if (!currentData) return;
+  const c = (currentData.candidates || [])[idx];
+  if (!c) return;
+  const ev = c.evidence || {};
+  const sig = c.signals || {};
+  const tls = ev.tls || {};
+  const ml = ev.ml_analysis || {};
+  const adv = ev.advanced_analysis || {};
+  const breakdown = ev.score_breakdown || {};
+  const providers = ev.providers || [];
+
+  document.getElementById('dDomain').textContent = String(c.domain || '').replace(/\./g, '[.]');
+  document.getElementById('dBadges').innerHTML = `${vBadge(c.label)} ${hBadge((ev.liveness||{}).http_status)} <span class="tag">Score: ${c.score}/100</span>`;
+
+  const bdRows = Object.entries(breakdown).filter(([,v]) => v && v !== 0).map(([k,v]) =>
+    `<div class="kv-box"><div class="kv-k">${esc(k)}</div><div class="kv-v">+${esc(v)}</div></div>`
+  ).join('') || '<div style="font-size:12px;color:var(--muted)">ไม่มีรายการคะแนนแยกย่อย</div>';
+
+  const provHtml = providers.length ? providers.map(p =>
+    `<span class="prov-pill ${p.hit ? 'p-hit' : 'p-ok'}">${p.hit ? '🚨' : '✓'} ${esc(p.name)}</span>`
+  ).join('') : '<span style="font-size:12px;color:var(--muted)">ไม่มีข้อมูล Provider</span>';
+
+  const heurHtml = (sig.heuristics || []).length
+    ? (sig.heuristics || []).map(h => `<span class="tag">${esc(h)}</span>`).join(' ')
+    : '<span style="font-size:12px;color:var(--muted)">ไม่พบสัญญาณ Heuristics</span>';
+
+  const shotHtml = c._shot_data_uri
+    ? `<div class="d-section"><div class="d-title">📸 ภาพหลักฐาน Screenshot</div><img class="drawer-shot" src="${c._shot_data_uri}" onclick="openModal('${c._shot_data_uri}')" /></div>`
+    : '';
+
+  document.getElementById('drawerContent').innerHTML = `
+    ${shotHtml}
+    <div class="d-section">
+      <div class="d-title">🔎 ข้อมูลพื้นฐาน &amp; SSL/ML</div>
+      <div class="kv-grid">
+        <div class="kv-box"><div class="kv-k">Resolved IP</div><div class="kv-v mono">${esc(ev.resolved_ip || '-')}</div></div>
+        <div class="kv-box"><div class="kv-k">Domain Age</div><div class="kv-v">${sig.domain_age_days != null ? sig.domain_age_days + ' วัน' : '-'}</div></div>
+        <div class="kv-box"><div class="kv-k">Visual Similarity</div><div class="kv-v">${adv.visual_similarity ?? '-'}</div></div>
+        <div class="kv-box"><div class="kv-k">ML Score</div><div class="kv-v">${ml.ml_score ?? '-'} (${esc(ml.ml_label || '-')})</div></div>
+        <div class="kv-box" style="grid-column:1/-1"><div class="kv-k">SSL SHA-256 Fingerprint</div><div class="kv-v mono">${esc(tls.sha256_fingerprint || '-')}</div></div>
+      </div>
+    </div>
+    <div class="d-section">
+      <div class="d-title">🧮 รายละเอียดการคิดคะแนน (Score Breakdown)</div>
+      <div class="kv-grid">${bdRows}</div>
+    </div>
+    <div class="d-section">
+      <div class="d-title">🛡️ ผลตรวจจาก Threat Intel Providers (${providers.length})</div>
+      <div class="prov-grid">${provHtml}</div>
+    </div>
+    <div class="d-section">
+      <div class="d-title">⚡ สัญญาณ Heuristics ที่ตรวจเจอ</div>
+      <div class="prov-grid">${heurHtml}</div>
+    </div>
+  `;
+  document.getElementById('drawerBg').style.display = 'flex';
+}
+function closeDrawer(e) { if (e.target.id === 'drawerBg') document.getElementById('drawerBg').style.display = 'none'; }
+
 function openModal(src) {
   document.getElementById('modalImg').src = src;
   document.getElementById('imgModal').style.display = 'flex';
 }
 
+function downloadFile(kind) {
+  if (!currentFile) return;
+  window.location.href = `/api/download?file=${encodeURIComponent(currentFile)}&kind=${encodeURIComponent(kind)}`;
+  showToast(`⬇️ กำลังดาวน์โหลดไฟล์ ${kind.toUpperCase()}...`);
+}
+
 function copyBlocklist() {
   if (!currentData || !currentData.iocs) return;
   const lines = [...(currentData.iocs.domains || []), ...(currentData.iocs.ips || [])];
-  if (!lines.length) return alert('ไม่มีรายการ Blocklist');
-  navigator.clipboard.writeText(lines.join('\n')).then(() => alert('คัดลอก Blocklist เรียบร้อยแล้ว!'));
+  if (!lines.length) return showToast('ไม่มีรายการ Blocklist ในไฟล์นี้');
+  navigator.clipboard.writeText(lines.join('\n')).then(() => showToast(`📋 คัดลอก Blocklist ${lines.length} รายการแล้ว!`));
+}
+
+function quickScan(domain) {
+  document.getElementById('domainInput').value = domain;
+  startScan();
 }
 
 async function startScan() {
   const domain = document.getElementById('domainInput').value.trim();
-  if (!domain) return alert('กรุณาพิมพ์ชื่อโดเมน เช่น kasikornbank.com');
+  if (!domain) return showToast('⚠️ กรุณาพิมพ์ชื่อโดเมนก่อนครับ');
   const res = await fetch('/api/scan', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({domain})
   });
   const data = await res.json();
-  if (!res.ok) return alert(data.error || 'เริ่มสแกนไม่สำเร็จ');
+  if (!res.ok) return showToast('❌ ' + (data.error || 'เริ่มสแกนไม่สำเร็จ'));
+  showToast(`🚀 เริ่มสแกน ${domain} แล้ว`);
+  startPolling();
+}
+
+async function startBatch() {
+  if (!confirm('ต้องการเริ่มสแกนทุกโดเมนในไฟล์ targets.txt ใช่ไหมครับ? (อาจใช้เวลาหลายนาที)')) return;
+  const res = await fetch('/api/batch', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  const data = await res.json();
+  if (!res.ok) return showToast('❌ ' + (data.error || 'เริ่ม Batch Scan ไม่สำเร็จ'));
+  showToast('📦 เริ่ม Batch Scan จาก targets.txt แล้ว');
   startPolling();
 }
 
 async function runCheckLive() {
   if (!currentFile) return;
   const res = await fetch('/api/check_live', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({file: currentFile})
   });
   const data = await res.json();
-  if (!res.ok) return alert(data.error || 'เริ่มเช็ก 200/404 ไม่สำเร็จ');
+  if (!res.ok) return showToast('❌ ' + (data.error || 'เริ่มเช็ก 200/404 ไม่สำเร็จ'));
+  showToast('✅ กำลังเช็ก HTTP 200 / ตัด 404...');
   startPolling();
 }
 
@@ -754,8 +1049,8 @@ function startPolling() {
 async function pollStatus() {
   const res = await fetch('/api/status');
   const st = await res.json();
-  const scanBtn = document.getElementById('scanBtn');
-  scanBtn.disabled = st.running;
+  document.getElementById('scanBtn').disabled = st.running;
+  document.getElementById('batchBtn').disabled = st.running;
   document.getElementById('logTitle').textContent = st.running
     ? `⚙️ กำลังรัน ${st.task_type}: ${st.target}`
     : `✅ เสร็จสิ้น ${st.task_type}: ${st.target} (Exit: ${st.exit_code})`;
@@ -765,19 +1060,14 @@ async function pollStatus() {
   pre.scrollTop = pre.scrollHeight;
 
   if (!st.running) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+    clearInterval(pollTimer); pollTimer = null;
+    showToast(`✅ งาน ${st.task_type} เสร็จเรียบร้อย!`);
     await loadHistory(false);
-    const listRes = await fetch('/api/reports');
-    const list = await listRes.json();
-    if (list.length) loadReport(list[0].filename);
+    if (historyList.length) loadReport(historyList[0].filename);
   }
 }
 
-document.getElementById('domainInput').addEventListener('keydown', e => {
-  if (e.key === 'Enter') startScan();
-});
-
+document.getElementById('domainInput').addEventListener('keydown', e => { if (e.key === 'Enter') startScan(); });
 loadHistory(true);
 </script>
 </body>
@@ -804,6 +1094,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_download(self, content: bytes, filename: str, content_type: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -838,6 +1136,51 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             if uri:
                                 c["_shot_data_uri"] = uri
                 self._send_json(data)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
+        if parsed.path == "/api/download":
+            qs = parse_qs(parsed.query)
+            fname = (qs.get("file") or [""])[0]
+            kind = (qs.get("kind") or ["json"])[0].lower()
+            fpath = _safe_data_path(fname)
+            if not fpath:
+                self._send_json({"error": "file not found"}, status=404)
+                return
+            if kind == "json":
+                with open(fpath, "rb") as f:
+                    self._send_download(f.read(), os.path.basename(fpath), "application/json; charset=utf-8")
+                return
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                exports = (data.get("meta") or {}).get("ioc_exports") or {}
+                exp_path = exports.get(kind)
+                if exp_path:
+                    safe_exp = _safe_data_path(os.path.basename(exp_path))
+                    if safe_exp:
+                        with open(safe_exp, "rb") as f:
+                            ctype = "text/csv; charset=utf-8" if kind == "csv" else "text/plain; charset=utf-8"
+                            self._send_download(f.read(), os.path.basename(safe_exp), ctype)
+                        return
+                # Fallback: generate CSV/TXT on the fly from JSON iocs
+                iocs = data.get("iocs") or {}
+                stem = os.path.splitext(os.path.basename(fpath))[0]
+                if kind == "txt":
+                    lines = (iocs.get("domains") or []) + (iocs.get("ips") or [])
+                    self._send_download(("\n".join(lines) + "\n").encode("utf-8"), f"{stem}_blocklist.txt", "text/plain; charset=utf-8")
+                    return
+                import csv as _csv
+                import io as _io
+                buf = _io.StringIO()
+                recs = iocs.get("records") or []
+                fields = ["type", "indicator", "defanged", "verdict", "score", "http_status", "sources", "country", "isp", "tls_sha256"]
+                w = _csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+                w.writeheader()
+                for r in recs:
+                    w.writerow(r)
+                self._send_download(buf.getvalue().encode("utf-8-sig"), f"{stem}_iocs.csv", "text/csv; charset=utf-8")
             except Exception as e:
                 self._send_json({"error": str(e)}, status=500)
             return
@@ -882,6 +1225,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"started": True, "domain": domain})
             return
 
+        if parsed.path == "/api/batch":
+            main_py = _find_script("main.py")
+            targets_txt = os.path.join(BASE_DIR, "targets.txt")
+            if not main_py or not os.path.exists(targets_txt):
+                self._send_json({"error": "ไม่พบไฟล์ main.py หรือ targets.txt ที่หน้าแรก"}, status=404)
+                return
+            ok = _run_background_cmd(
+                [sys.executable, main_py, "--batch", targets_txt],
+                task_type="Batch Scan",
+                target="targets.txt",
+            )
+            if not ok:
+                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
+                return
+            self._send_json({"started": True})
+            return
+
         if parsed.path == "/api/check_live":
             fname = str(payload.get("file") or "").strip()
             fpath = _safe_data_path(fname)
@@ -910,13 +1270,13 @@ def main() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
     url = f"http://{HOST}:{PORT}/"
-    print(f"🚀 เปิดหน้าเว็บ SOC Dashboard แล้วที่: {url}")
+    print(f"🚀 เปิดหน้าเว็บ SOC Command Center แล้วที่: {url}")
     print("   (กด Ctrl + C ใน Terminal เพื่อปิดเซิร์ฟเวอร์)")
     threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n🛑 ปิดหน้าเว็บ SOC Dashboard เรียบร้อยแล้ว")
+        print("\n🛑 ปิดหน้าเว็บ SOC Command Center เรียบร้อยแล้ว")
     finally:
         server.server_close()
 
