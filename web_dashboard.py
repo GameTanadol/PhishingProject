@@ -947,14 +947,14 @@ function showToast(msg) {
 function applyModeUI(mode) {
   document.documentElement.setAttribute('data-mode', mode);
   const btn = document.getElementById('modeToggleBtn');
-  if (btn) btn.textContent = mode === 'dark' ? '☀️' : '🌙';
+  if (btn) btn.textContent = mode === 'dark' ? '🌞' : '🌜';
 }
 function toggleMode() {
   const cur = document.documentElement.getAttribute('data-mode') || 'light';
   const next = cur === 'dark' ? 'light' : 'dark';
   applyModeUI(next);
   localStorage.setItem('soc_mode_v4', next);
-  showToast(next === 'dark' ? '🌙 เปลี่ยนเป็นพื้นหลังโหมดมืดแล้ว' : '☀️ เปลี่ยนเป็นพื้นหลังโหมดสว่างแล้ว');
+  showToast(next === 'dark' ? '🌜 เปลี่ยนเป็นพื้นหลังโหมดมืดแล้ว' : '🌞 เปลี่ยนเป็นพื้นหลังโหมดสว่างแล้ว');
 }
 function setTheme(name) {
   document.documentElement.setAttribute('data-theme', name);
