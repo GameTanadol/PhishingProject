@@ -1,5 +1,6 @@
 import contextlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 from datetime import datetime, timezone
 from functools import lru_cache
 import io
@@ -941,6 +942,189 @@ def _process_candidate(
     }
 
 
+def _defang_ioc(value: str) -> str:
+    """แปลง URL/Domain/IP ให้ปลอดภัยเวลาเอาไปแปะในรายงานหรือแชท (กันเผลอกดคลิก)"""
+    s = (value or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https://", "hxxps://", s, flags=re.IGNORECASE)
+    s = re.sub(r"^http://", "hxxp://", s, flags=re.IGNORECASE)
+    return s.replace(".", "[.]")
+
+
+def _extract_iocs(
+    evaluated_results: List[Dict[str, Any]],
+    include_labels: tuple = ("phishing", "suspicious"),
+) -> Dict[str, Any]:
+    """สกัด IOC (Domain, URL, IP, Favicon Hash) จากผลประเมินที่เป็น Phishing / Suspicious"""
+    domains: Set[str] = set()
+    urls: Set[str] = set()
+    ips: Set[str] = set()
+    favicon_hashes: Set[str] = set()
+    records: List[Dict[str, Any]] = []
+    seen_records: Set[tuple] = set()
+
+    phishing_count = 0
+    suspicious_count = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for item in evaluated_results or []:
+        if not isinstance(item, dict):
+            continue
+
+        label = str(item.get("label") or "").strip()
+        label_low = label.lower()
+        if label_low not in include_labels:
+            continue
+
+        if label_low == "phishing":
+            phishing_count += 1
+        elif label_low == "suspicious":
+            suspicious_count += 1
+
+        score = item.get("score", 0)
+        domain = str(item.get("domain") or "").strip().lower()
+        discovery_source = str(item.get("source") or "unknown").strip()
+        signals = item.get("signals") or {}
+        evidence = item.get("evidence") or {}
+
+        # รวมรายชื่อ provider ที่ตรวจเจอ (hit=True)
+        hit_sources: List[str] = [
+            str(s) for s in (signals.get("reputation") or []) if s
+        ]
+        if not hit_sources:
+            for p in evidence.get("providers") or []:
+                if isinstance(p, dict) and p.get("hit") and p.get("name"):
+                    hit_sources.append(str(p["name"]))
+        sources_str = ", ".join(hit_sources) if hit_sources else f"heuristics ({discovery_source})"
+
+        # สร้างรายการ URL ที่เกี่ยวข้อง (หน้าหลัก + หน้าล็อกอินที่สแกนเจอถ้ามี)
+        item_urls: List[str] = []
+        if domain:
+            item_urls.append(f"https://{domain}/")
+        login_scan = evidence.get("login_scan") or {}
+        for hit_u in login_scan.get("urls_hit") or []:
+            u_str = str(hit_u).strip()
+            if u_str and u_str not in item_urls:
+                item_urls.append(u_str)
+
+        # ดึง IP จาก evidence
+        item_ips: Set[str] = set()
+        resolved_ip = evidence.get("resolved_ip")
+        if isinstance(resolved_ip, str) and resolved_ip.strip():
+            item_ips.add(resolved_ip.strip())
+
+        # ดึง Favicon Hash (กรณีจับได้)
+        fav_info = evidence.get("favicon") or {}
+        cand_fav = fav_info.get("candidate_hash")
+        fav_hash_str = str(cand_fav).strip() if cand_fav is not None else ""
+
+        def _add_record(ioc_type: str, raw_val: str) -> None:
+            if not raw_val:
+                return
+            key = (ioc_type, raw_val)
+            if key in seen_records:
+                return
+            seen_records.add(key)
+            records.append(
+                {
+                    "type": ioc_type,
+                    "indicator": raw_val,
+                    "defanged": (
+                        _defang_ioc(raw_val)
+                        if ioc_type in ("domain", "url", "ip")
+                        else raw_val
+                    ),
+                    "verdict": label,
+                    "score": score,
+                    "discovery_source": discovery_source,
+                    "sources": sources_str,
+                    "observed_at": now_iso,
+                }
+            )
+
+        if domain:
+            domains.add(domain)
+            _add_record("domain", domain)
+        for u in item_urls:
+            urls.add(u)
+            _add_record("url", u)
+        for ip_val in sorted(item_ips):
+            ips.add(ip_val)
+            _add_record("ip", ip_val)
+        if fav_hash_str:
+            favicon_hashes.add(fav_hash_str)
+            _add_record("favicon_hash", fav_hash_str)
+
+    return {
+        "summary": {
+            "phishing_targets": phishing_count,
+            "suspicious_targets": suspicious_count,
+            "unique_domains": len(domains),
+            "unique_urls": len(urls),
+            "unique_ips": len(ips),
+            "unique_favicon_hashes": len(favicon_hashes),
+            "total_iocs": len(records),
+        },
+        "domains": sorted(domains),
+        "defanged_domains": [_defang_ioc(d) for d in sorted(domains)],
+        "urls": sorted(urls),
+        "defanged_urls": [_defang_ioc(u) for u in sorted(urls)],
+        "ips": sorted(ips),
+        "favicon_hashes": sorted(favicon_hashes),
+        "records": records,
+    }
+
+
+def _export_ioc_files(
+    iocs: Dict[str, Any],
+    target_domain: str,
+    output_dir: str = "data",
+    timestamp: Optional[str] = None,
+) -> Dict[str, str]:
+    """บันทึกไฟล์ IOC เป็น CSV (สำหรับวิเคราะห์/SIEM) และ TXT Blocklist (สำหรับ Firewall)"""
+    os.makedirs(output_dir, exist_ok=True)
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_target = re.sub(r"[^a-zA-Z0-9._-]", "_", (target_domain or "scan").strip())
+
+    csv_path = os.path.join(output_dir, f"ioc_{safe_target}_{ts}.csv")
+    txt_path = os.path.join(output_dir, f"ioc_{safe_target}_{ts}_blocklist.txt")
+
+    records = iocs.get("records", [])
+    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "type",
+                "indicator",
+                "defanged",
+                "verdict",
+                "score",
+                "discovery_source",
+                "sources",
+                "observed_at",
+            ],
+        )
+        writer.writeheader()
+        for row in records:
+            writer.writerow(row)
+
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(f"# IOC Blocklist for target: {target_domain}\n")
+        f.write(f"# Generated at: {datetime.now(timezone.utc).isoformat()}\n\n")
+        f.write("# --- DOMAINS ---\n")
+        for d in iocs.get("domains", []):
+            f.write(f"{d}\n")
+        f.write("\n# --- IPS ---\n")
+        for ip in iocs.get("ips", []):
+            f.write(f"{ip}\n")
+        f.write("\n# --- URLS ---\n")
+        for u in iocs.get("urls", []):
+            f.write(f"{u}\n")
+
+    return {"csv": csv_path, "txt": txt_path}
+
+
 def main():
     started_at = datetime.now(timezone.utc).isoformat()
 
@@ -1242,15 +1426,31 @@ def main():
         "benign": sum(1 for r in results if r.get("label") == "Benign"),
     }
 
+    data_dir = "data"
+    os.makedirs(data_dir, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = os.path.join(data_dir, f"results_{official_domain}_{timestamp}.json")
+
+    # สกัดและ Export IOC (เฉพาะ Phishing / Suspicious) สำหรับทีม SOC
+    iocs_data = _extract_iocs(results)
+    ioc_files = _export_ioc_files(
+        iocs_data,
+        official_domain,
+        output_dir=data_dir,
+        timestamp=timestamp,
+    )
+
     finished_at = datetime.now(timezone.utc).isoformat()
     out: Dict[str, Any] = {
         "brand": official_domain,
         "normalized_url": official_url,
         "candidates": results,
+        "iocs": iocs_data,
         "meta": {
             "discovery": discovery_info,
             "skipped_registered_domains": skipped_registered,
             "summary": summary,
+            "ioc_exports": ioc_files,
             "timestamps": {
                 "started_at": started_at,
                 "finished_at": finished_at,
@@ -1258,23 +1458,27 @@ def main():
         },
     }
 
-    data_dir = "data"
-    os.makedirs(data_dir, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{data_dir}/results_{official_domain}_{timestamp}.json"
-
     print(f"\n💾 กำลังบันทึกผลลัพธ์ลงไฟล์ {filename}...")
     with open(filename, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
 
+    ioc_summary = iocs_data.get("summary", {})
     print("✅ บันทึกผลลัพธ์เสร็จแล้ว!")
-    print(f"📁 ไฟล์ที่บันทึก: {filename}")
+    print(f"📁 ไฟล์รายงาน JSON: {filename}")
+    print(f"📄 ไฟล์ IOC (CSV): {ioc_files['csv']}")
+    print(f"🚫 ไฟล์ IOC Blocklist (TXT): {ioc_files['txt']}")
     print("\n📈 สรุปผลการตรวจสอบ:")
     print(f"   - โดเมนที่ค้นพบทั้งหมด: {summary['total_discovered']} (ตัดออก/ไม่ผ่านเกณฑ์: {summary['skipped']})")
     print(f"   - โดเมนที่ประเมินผล: {summary['total_candidates']}")
     print(f"   - 🚨 ฟิชชิ่ง: {summary['phishing']}")
     print(f"   - ⚠️ น่าสงสัย: {summary['suspicious']}")
     print(f"   - ✅ ปลอดภัย: {summary['benign']}")
+    print(
+        f"   - 🎯 IOC ที่สกัดได้: {ioc_summary.get('total_iocs', 0)} รายการ "
+        f"(Domain: {ioc_summary.get('unique_domains', 0)}, "
+        f"URL: {ioc_summary.get('unique_urls', 0)}, "
+        f"IP: {ioc_summary.get('unique_ips', 0)})"
+    )
 
 
 if __name__ == "__main__":
