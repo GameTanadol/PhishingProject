@@ -212,13 +212,107 @@ def _run_background_cmd(cmd: List[str], task_type: str, target: str) -> bool:
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="th" data-theme="neon">
+<html lang="th" data-theme="sage">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>SOC Phishing & IOC Command Center</title>
 <style>
-  :root, [data-theme="neon"] {
+  :root, [data-theme="sage"] {
+    --bg: #E6E6E6;
+    --bg-g1: rgba(186, 200, 177, 0.45);
+    --bg-g2: rgba(123, 150, 105, 0.18);
+    --bg-g3: rgba(108, 132, 128, 0.16);
+    --aside: #404E3B;
+    --panel: #F6F7F5;
+    --panel2: #E8EEE5;
+    --border: #BAC8B1;
+    --text: #2F3A2B;
+    --muted: #5A6F6B;
+    --accent: #7B9669;
+    --accent2: #6C8480;
+    --red: #C0392B;
+    --amber: #B7791F;
+    --green: #4F7942;
+    --cyan: #6C8480;
+    --pink: #9D5C63;
+  }
+  [data-theme="sage"] aside {
+    color: #E6E6E6;
+    border-right: 1px solid rgba(186, 200, 177, 0.25);
+  }
+  [data-theme="sage"] .logo {
+    background: linear-gradient(90deg, #E6E6E6, #BAC8B1);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  [data-theme="sage"] .scan-box {
+    background: rgba(230, 230, 230, 0.08);
+    border: 1px solid rgba(186, 200, 177, 0.28);
+  }
+  [data-theme="sage"] .scan-box label { color: #BAC8B1; }
+  [data-theme="sage"] aside input[type="text"] {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(186, 200, 177, 0.32);
+    color: #F6F7F5;
+  }
+  [data-theme="sage"] aside input[type="text"]::placeholder { color: #BAC8B1; opacity: 0.8; }
+  [data-theme="sage"] .q-chip {
+    background: rgba(186, 200, 177, 0.18);
+    border-color: rgba(186, 200, 177, 0.42);
+    color: #E6E6E6;
+  }
+  [data-theme="sage"] .q-chip:hover { background: #7B9669; color: #fff; }
+  [data-theme="sage"] .hist-head { color: #BAC8B1; }
+  [data-theme="sage"] aside button {
+    background: rgba(230, 230, 230, 0.12);
+    border-color: rgba(186, 200, 177, 0.30);
+    color: #E6E6E6;
+  }
+  [data-theme="sage"] .hist-item {
+    background: rgba(230, 230, 230, 0.07);
+    border-color: rgba(186, 200, 177, 0.20);
+    color: #E6E6E6;
+  }
+  [data-theme="sage"] .hist-item:hover {
+    background: rgba(123, 150, 105, 0.26);
+    border-color: #BAC8B1;
+  }
+  [data-theme="sage"] .hist-item.active {
+    background: linear-gradient(135deg, rgba(123, 150, 105, 0.45), rgba(108, 132, 128, 0.40));
+    border-color: #E6E6E6;
+  }
+  [data-theme="sage"] .hist-meta { color: #BAC8B1; }
+  [data-theme="sage"] .pill-live {
+    background: rgba(186, 200, 177, 0.25); border-color: #BAC8B1; color: #F6F7F5;
+  }
+  [data-theme="sage"] button.primary {
+    background: linear-gradient(135deg, #7B9669, #6C8480);
+    border-color: #BAC8B1; color: #fff;
+    box-shadow: 0 4px 14px rgba(64, 78, 59, 0.30);
+  }
+  [data-theme="sage"] button.batch-btn {
+    background: linear-gradient(135deg, #6C8480, #404E3B);
+    border-color: rgba(186, 200, 177, 0.5); color: #fff;
+  }
+  [data-theme="sage"] button.success {
+    background: linear-gradient(135deg, #404E3B, #7B9669);
+    border-color: #7B9669; color: #fff;
+  }
+  [data-theme="sage"] button.filter-btn.active {
+    background: linear-gradient(135deg, #404E3B, #7B9669); color: #fff;
+  }
+  [data-theme="sage"] .k1::before { background: linear-gradient(90deg, #404E3B, #7B9669); }
+  [data-theme="sage"] .k2::before { background: linear-gradient(90deg, #C0392B, #D96B5F); }
+  [data-theme="sage"] .k3::before { background: linear-gradient(90deg, #B7791F, #D4A14A); }
+  [data-theme="sage"] .k4::before { background: linear-gradient(90deg, #7B9669, #BAC8B1); }
+  [data-theme="sage"] .k5::before { background: linear-gradient(90deg, #6C8480, #7B9669); }
+  [data-theme="sage"] .drawer { background: #F6F7F5; color: #2F3A2B; }
+  [data-theme="sage"] .toast { background: #404E3B; color: #E6E6E6; border-color: #BAC8B1; }
+  [data-theme="sage"] .log-box { background: #2B3527; color: #E6E6E6; border-color: #7B9669; }
+  [data-theme="sage"] .log-head { color: #BAC8B1; }
+  [data-theme="sage"] tbody tr:hover td { background: rgba(186, 200, 177, 0.25); }
+  [data-theme="sage"] th { background: rgba(186, 200, 177, 0.30); color: #404E3B; }
+  [data-theme="neon"] {
     --bg: #060a16;
     --bg-g1: rgba(56, 189, 248, 0.18);
     --bg-g2: rgba(168, 85, 247, 0.18);
@@ -311,6 +405,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--border);
     cursor: pointer; padding: 0;
   }
+  .td-sage { background: linear-gradient(135deg, #7B9669, #404E3B); }
   .td-neon { background: linear-gradient(135deg, #38bdf8, #a855f7); }
   .td-matrix { background: linear-gradient(135deg, #10b981, #06b6d4); }
   .td-light { background: linear-gradient(135deg, #ffffff, #cbd5e1); }
@@ -516,6 +611,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="brand-row">
       <div class="logo">🛡️ SOC Command Center</div>
       <div class="theme-pills" title="สลับธีมสี">
+        <button class="theme-dot td-sage" onclick="setTheme('sage')" title="Sage Forest (#7B9669 / #404E3B)"></button>
         <button class="theme-dot td-neon" onclick="setTheme('neon')" title="Cyber Neon"></button>
         <button class="theme-dot td-matrix" onclick="setTheme('matrix')" title="Emerald Matrix"></button>
         <button class="theme-dot td-light" onclick="setTheme('light')" title="Light Projector"></button>
@@ -676,11 +772,11 @@ function showToast(msg) {
 }
 function setTheme(name) {
   document.documentElement.setAttribute('data-theme', name);
-  localStorage.setItem('soc_theme', name);
+  localStorage.setItem('soc_theme_v4', name);
   showToast(`เปลี่ยนธีมเป็น ${name.toUpperCase()} แล้ว`);
 }
 (function initTheme() {
-  const saved = localStorage.getItem('soc_theme');
+  const saved = localStorage.getItem('soc_theme_v4');
   if (saved) document.documentElement.setAttribute('data-theme', saved);
 })();
 
