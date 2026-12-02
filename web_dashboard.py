@@ -312,50 +312,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="sage"] .log-head { color: #BAC8B1; }
   [data-theme="sage"] tbody tr:hover td { background: rgba(186, 200, 177, 0.25); }
   [data-theme="sage"] th { background: rgba(186, 200, 177, 0.30); color: #404E3B; }
-  /* แบบ 2: Warm Amber Slate (#7C7D75, #ADACA7, #FCF8D8, #D9DADF, #DD700B) */
-  [data-theme="amber"] {
-    --bg: #D9DADF;
-    --bg-g1: rgba(252, 248, 216, 0.72);
-    --bg-g2: rgba(221, 112, 11, 0.14);
-    --bg-g3: rgba(124, 125, 117, 0.16);
-    --aside: #7C7D75;
-    --panel: #F9F8F3;
-    --panel2: #FCF8D8;
-    --border: #ADACA7;
-    --text: #2F302C;
-    --muted: #5F6059;
-    --accent: #DD700B;
-    --accent2: #7C7D75;
-    --red: #C62828;
-    --amber: #DD700B;
-    --green: #2E7D32;
-    --cyan: #5C6B73;
-    --pink: #B85D19;
+  /* แบบ 2: Nordic Ocean Slate (#5289AD, #243C4C, #ACBCBF, #F4FCFB, #698696) */
+  [data-theme="ocean"] {
+    --bg: #EBF4F5;
+    --bg-g1: rgba(82, 137, 173, 0.22);
+    --bg-g2: rgba(172, 188, 191, 0.38);
+    --bg-g3: rgba(105, 134, 150, 0.16);
+    --aside: #243C4C;
+    --panel: #F4FCFB;
+    --panel2: #E4EFF1;
+    --border: #ACBCBF;
+    --text: #1E3240;
+    --muted: #526D7C;
+    --accent: #5289AD;
+    --accent2: #698696;
+    --red: #C83E4D;
+    --amber: #C98A1C;
+    --green: #2B8A6E;
+    --cyan: #5289AD;
+    --pink: #7B6B9E;
   }
-  [data-theme="amber"] aside { color: #FCF8D8; border-right: 1px solid rgba(252,248,216,0.28); }
-  [data-theme="amber"] .logo { background: linear-gradient(90deg, #FCF8D8, #FFB76B); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-  [data-theme="amber"] .scan-box { background: rgba(252,248,216,0.12); border-color: rgba(252,248,216,0.32); }
-  [data-theme="amber"] .scan-box label, [data-theme="amber"] .hist-head, [data-theme="amber"] .hist-meta { color: #FCF8D8; }
-  [data-theme="amber"] aside input[type="text"] { background: rgba(255,255,255,0.14); border-color: rgba(252,248,216,0.38); color: #fff; }
-  [data-theme="amber"] aside input[type="text"]::placeholder { color: #FCF8D8; opacity: 0.78; }
-  [data-theme="amber"] .q-chip { background: rgba(252,248,216,0.18); border-color: rgba(252,248,216,0.45); color: #FCF8D8; }
-  [data-theme="amber"] .q-chip:hover { background: #DD700B; color: #fff; border-color: #DD700B; }
-  [data-theme="amber"] aside button:not(.theme-dot):not(.primary):not(.batch-btn) { background: rgba(252,248,216,0.15); border-color: rgba(252,248,216,0.35); color: #FCF8D8; }
-  [data-theme="amber"] .hist-item { background: rgba(252,248,216,0.10); border-color: rgba(252,248,216,0.24); color: #fff; }
-  [data-theme="amber"] .hist-item.active { background: linear-gradient(135deg, rgba(221,112,11,0.75), rgba(124,125,117,0.55)); border-color: #FCF8D8; }
-  [data-theme="amber"] button.primary { background: linear-gradient(135deg, #DD700B, #B85800); border-color: #FCF8D8; color: #fff; }
-  [data-theme="amber"] button.batch-btn { background: linear-gradient(135deg, #5F6059, #7C7D75); border-color: #FCF8D8; color: #fff; }
-  [data-theme="amber"] button.success { background: linear-gradient(135deg, #DD700B, #E88A2E); border-color: #DD700B; color: #fff; }
-  [data-theme="amber"] button.filter-btn.active, [data-theme="amber"] .http-pill-btn.active { background: linear-gradient(135deg, #7C7D75, #DD700B); color: #fff; }
-  [data-theme="amber"] .k1::before { background: linear-gradient(90deg, #7C7D75, #ADACA7); }
-  [data-theme="amber"] .k2::before { background: linear-gradient(90deg, #C62828, #DD700B); }
-  [data-theme="amber"] .k3::before { background: linear-gradient(90deg, #DD700B, #F3A953); }
-  [data-theme="amber"] .k4::before { background: linear-gradient(90deg, #2E7D32, #7C7D75); }
-  [data-theme="amber"] .k5::before { background: linear-gradient(90deg, #DD700B, #7C7D75); }
-  [data-theme="amber"] th { background: rgba(173,172,167,0.28); color: #2F302C; }
-  [data-theme="amber"] .drawer { background: #F9F8F3; color: #2F302C; }
-  [data-theme="amber"] .toast { background: #7C7D75; color: #FCF8D8; border-color: #DD700B; }
-
+  [data-theme="ocean"] aside { color: #F4FCFB; border-right: 1px solid rgba(172,188,191,0.28); }
+  [data-theme="ocean"] .logo { background: linear-gradient(90deg, #F4FCFB, #ACBCBF, #7BB6DC); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  [data-theme="ocean"] .scan-box { background: rgba(244,252,251,0.08); border-color: rgba(172,188,191,0.32); }
+  [data-theme="ocean"] .scan-box label, [data-theme="ocean"] .hist-head, [data-theme="ocean"] .hist-meta { color: #ACBCBF; }
+  [data-theme="ocean"] aside input[type="text"] { background: rgba(244,252,251,0.11); border-color: rgba(172,188,191,0.35); color: #F4FCFB; }
+  [data-theme="ocean"] aside input[type="text"]::placeholder { color: #ACBCBF; opacity: 0.82; }
+  [data-theme="ocean"] .q-chip { background: rgba(82,137,173,0.25); border-color: rgba(172,188,191,0.45); color: #F4FCFB; }
+  [data-theme="ocean"] .q-chip:hover { background: #5289AD; color: #fff; border-color: #F4FCFB; }
+  [data-theme="ocean"] aside button:not(.theme-dot):not(.primary):not(.batch-btn) { background: rgba(244,252,251,0.12); border-color: rgba(172,188,191,0.32); color: #F4FCFB; }
+  [data-theme="ocean"] .hist-item { background: rgba(244,252,251,0.07); border-color: rgba(172,188,191,0.22); color: #F4FCFB; }
+  [data-theme="ocean"] .hist-item:hover { background: rgba(82,137,173,0.28); border-color: #ACBCBF; }
+  [data-theme="ocean"] .hist-item.active { background: linear-gradient(135deg, rgba(82,137,173,0.62), rgba(105,134,150,0.45)); border-color: #F4FCFB; }
+  [data-theme="ocean"] .pill-live { background: rgba(172,188,191,0.25); border-color: #ACBCBF; color: #F4FCFB; }
+  [data-theme="ocean"] button.primary { background: linear-gradient(135deg, #5289AD, #3B6E90); border-color: #ACBCBF; color: #fff; box-shadow: 0 4px 14px rgba(36,60,76,0.32); }
+  [data-theme="ocean"] button.batch-btn { background: linear-gradient(135deg, #698696, #243C4C); border-color: #ACBCBF; color: #fff; }
+  [data-theme="ocean"] button.success { background: linear-gradient(135deg, #243C4C, #5289AD); border-color: #5289AD; color: #fff; }
+  [data-theme="ocean"] button.filter-btn.active, [data-theme="ocean"] .http-pill-btn.active { background: linear-gradient(135deg, #243C4C, #5289AD); color: #fff; }
+  [data-theme="ocean"] .k1::before { background: linear-gradient(90deg, #243C4C, #5289AD); }
+  [data-theme="ocean"] .k2::before { background: linear-gradient(90deg, #C83E4D, #E26D7A); }
+  [data-theme="ocean"] .k3::before { background: linear-gradient(90deg, #C98A1C, #E3B04B); }
+  [data-theme="ocean"] .k4::before { background: linear-gradient(90deg, #2B8A6E, #698696); }
+  [data-theme="ocean"] .k5::before { background: linear-gradient(90deg, #5289AD, #698696); }
+  [data-theme="ocean"] th { background: rgba(172,188,191,0.32); color: #243C4C; }
+  [data-theme="ocean"] tbody tr:hover td { background: rgba(82,137,173,0.10); }
+  [data-theme="ocean"] .drawer { background: #F4FCFB; color: #1E3240; }
+  [data-theme="ocean"] .toast { background: #243C4C; color: #F4FCFB; border-color: #5289AD; }
+  [data-theme="ocean"] .log-box { background: #162631; color: #F4FCFB; border-color: #5289AD; }
+  [data-theme="ocean"] .log-head { color: #ACBCBF; }
   /* แบบ 3: Terracotta Mocha (#EBEFEE, #CCB499, #C8906D, #BB6C43, #4A413C) */
   [data-theme="mocha"] {
     --bg: #EBEFEE;
@@ -457,24 +461,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-mode="dark"][data-theme="sage"] .drawer { background: #1E271B; color: #EEF2EC; }
   [data-mode="dark"][data-theme="sage"] th { background: rgba(186, 200, 177, 0.12); color: #BAC8B1; }
 
-  [data-mode="dark"][data-theme="amber"] {
-    --bg: #181816;
-    --bg-g1: rgba(221, 112, 11, 0.18);
-    --bg-g2: rgba(252, 248, 216, 0.08);
-    --bg-g3: rgba(124, 125, 117, 0.15);
-    --aside: #262723;
-    --panel: rgba(34, 35, 31, 0.92);
-    --panel2: rgba(49, 50, 45, 0.85);
-    --border: rgba(173, 172, 167, 0.24);
-    --text: #F5F4EE;
-    --muted: #C6C5BE;
+  [data-mode="dark"][data-theme="ocean"] {
+    --bg: #101B23;
+    --bg-g1: rgba(82, 137, 173, 0.22);
+    --bg-g2: rgba(105, 134, 150, 0.16);
+    --bg-g3: rgba(36, 60, 76, 0.28);
+    --aside: #1A2C38;
+    --panel: rgba(26, 44, 56, 0.92);
+    --panel2: rgba(36, 60, 76, 0.85);
+    --border: rgba(172, 188, 191, 0.24);
+    --text: #F4FCFB;
+    --muted: #ACBCBF;
     --red: #FB7185;
-    --amber: #FF9F43;
+    --amber: #FBBF24;
     --green: #6EE7B7;
-    --cyan: #FCF8D8;
+    --cyan: #7BB6DC;
   }
-  [data-mode="dark"][data-theme="amber"] .drawer { background: #20211D; color: #F5F4EE; }
-  [data-mode="dark"][data-theme="amber"] th { background: rgba(252, 248, 216, 0.10); color: #FCF8D8; }
+  [data-mode="dark"][data-theme="ocean"] .drawer { background: #162631; color: #F4FCFB; }
+  [data-mode="dark"][data-theme="ocean"] th { background: rgba(172, 188, 191, 0.12); color: #ACBCBF; }
 
   [data-mode="dark"][data-theme="mocha"] {
     --bg: #1A1614;
@@ -569,7 +573,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     cursor: pointer; padding: 0;
   }
   .td-sage   { background: linear-gradient(135deg, #7B9669 50%, #404E3B 50%) !important; border-color: #BAC8B1 !important; }
-  .td-amber  { background: linear-gradient(135deg, #DD700B 50%, #7C7D75 50%) !important; border-color: #FCF8D8 !important; }
+  .td-ocean  { background: linear-gradient(135deg, #5289AD 50%, #243C4C 50%) !important; border-color: #ACBCBF !important; }
   .td-mocha  { background: linear-gradient(135deg, #BB6C43 50%, #4A413C 50%) !important; border-color: #CCB499 !important; }
   .td-violet { background: linear-gradient(135deg, #DCCE40 50%, #341C67 50%) !important; border-color: #C4AEF4 !important; }
 
@@ -781,7 +785,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="logo">🛡️ SOC Command Center</div>
       <div class="theme-pills" title="สลับธีมสีทั้ง 4 แบบ">
         <button class="theme-dot td-sage" onclick="setTheme('sage')" title="แบบ 1: Sage Forest (#7B9669 / #404E3B)"></button>
-        <button class="theme-dot td-amber" onclick="setTheme('amber')" title="แบบ 2: Warm Amber Slate (#DD700B / #7C7D75)"></button>
+        <button class="theme-dot td-ocean" onclick="setTheme('ocean')" title="แบบ 2: Nordic Ocean Slate (#5289AD / #243C4C)"></button>
         <button class="theme-dot td-mocha" onclick="setTheme('mocha')" title="แบบ 3: Terracotta Mocha (#BB6C43 / #4A413C)"></button>
         <button class="theme-dot td-violet" onclick="setTheme('violet')" title="แบบ 4: Royal Violet Gold (#341C67 / #DCCE40)"></button>
         <button id="modeToggleBtn" class="mode-btn" onclick="toggleMode()" title="สลับพื้นหลัง สว่าง / มืด">🌙</button>
@@ -973,7 +977,7 @@ function setTheme(name) {
 }
 (function initTheme() {
   const savedTheme = localStorage.getItem('soc_theme_v4');
-  if (['sage', 'amber', 'mocha', 'violet'].includes(savedTheme)) {
+  if (['sage', 'ocean', 'mocha', 'violet'].includes(savedTheme)) {
     document.documentElement.setAttribute('data-theme', savedTheme);
   }
   const savedMode = localStorage.getItem('soc_mode_v4');
