@@ -782,7 +782,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="layout">
   <aside>
     <div class="brand-row">
-      <div class="logo">🛡️ SOC Command Center</div>
+      <div class="logo">🆔 SOC Command Center</div>
       <div class="theme-pills" title="สลับธีมสีทั้ง 4 แบบ">
         <button class="theme-dot td-sage" onclick="setTheme('sage')" title="แบบ 1: Sage Forest (#7B9669 / #404E3B)"></button>
         <button class="theme-dot td-ocean" onclick="setTheme('ocean')" title="แบบ 2: Nordic Ocean Slate (#5289AD / #243C4C)"></button>
@@ -822,11 +822,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="pageSub" class="sub">คลิกที่แถวโดเมนใดก็ได้เพื่อเปิด Forensic Inspector ดูคะแนนและหลักฐานเชิงลึก</div>
       </div>
       <div class="actions">
-        <button id="liveBtn" class="success" onclick="runCheckLive()" disabled>✅ เช็ก 200 / ตัด 404</button>
-        <button id="copyBtn" onclick="copyBlocklist()" disabled>📋 Blocklist</button>
-        <button id="dlCsvBtn" onclick="downloadFile('csv')" disabled>⬇️ CSV</button>
-        <button id="dlTxtBtn" onclick="downloadFile('txt')" disabled>⬇️ TXT</button>
-        <button id="dlJsonBtn" onclick="downloadFile('json')" disabled>⬇️ JSON</button>
+        <button id="liveBtn" class="success" onclick="runCheckLive()" disabled>✔️ เช็ก 200 / ตัด 404</button>
+        <button id="copyBtn" onclick="copyBlocklist()" disabled>📒 Blocklist</button>
+        <button id="dlCsvBtn" onclick="downloadFile('csv')" disabled>👇 CSV</button>
+        <button id="dlTxtBtn" onclick="downloadFile('txt')" disabled>👇TXT</button>
+        <button id="dlJsonBtn" onclick="downloadFile('json')" disabled>👇 JSON</button>
         <button onclick="window.print()">🖨️ PDF</button>
         <button id="delCurBtn" class="danger-soft" onclick="deleteReport(currentFile)" disabled>🗑️ ลบ</button>
       </div>
@@ -844,7 +844,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="kpi k1"><div class="kpi-l">ประเมินแล้ว</div><div id="kTotal" class="kpi-v">-</div></div>
       <div class="kpi k2"><div class="kpi-l">🚨 Phishing</div><div id="kPhish" class="kpi-v c-red">-</div></div>
       <div class="kpi k3"><div class="kpi-l">⚠️ Suspicious</div><div id="kSusp" class="kpi-v c-amber">-</div></div>
-      <div class="kpi k4"><div class="kpi-l">✅ Benign</div><div id="kBenign" class="kpi-v c-green">-</div></div>
+      <div class="kpi k4"><div class="kpi-l">✔️ Benign</div><div id="kBenign" class="kpi-v c-green">-</div></div>
       <div class="kpi k5"><div class="kpi-l">🎯 IOCs</div><div id="kIoc" class="kpi-v c-cyan">-</div></div>
     </div>
 
@@ -879,13 +879,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="panel">
       <div class="panel-head">
-        <h2 id="candTitle">📋 โดเมนทั้งหมดที่ประเมิน (คลิกแถวเพื่อดูรายละเอียด)</h2>
+        <h2 id="candTitle">📒โดเมนทั้งหมดที่ประเมิน (คลิกแถวเพื่อดูรายละเอียด)</h2>
         <div class="actions">
           <input id="candSearch" class="search-mini" type="text" placeholder="ค้นหาโดเมน / IP..." oninput="renderCandidates()" />
           <button class="filter-btn active" onclick="setFilter('all', this)">ทั้งหมด</button>
           <button class="filter-btn" onclick="setFilter('phishing', this)">🚨 Phishing</button>
           <button class="filter-btn" onclick="setFilter('suspicious', this)">⚠️ Suspicious</button>
-          <button class="filter-btn" onclick="setFilter('benign', this)">✅ Benign</button>
+          <button class="filter-btn" onclick="setFilter('benign', this)">✔️ Benign</button>
         </div>
       </div>
       <div id="httpFilterBar" class="http-filter-bar">
@@ -992,7 +992,7 @@ function vBadge(v) {
   const l = String(v || "").toLowerCase();
   if (l === "phishing") return '<span class="badge b-phish">🚨 Phishing</span>';
   if (l === "suspicious") return '<span class="badge b-susp">⚠️ Suspicious</span>';
-  return '<span class="badge b-benign">✅ Benign</span>';
+  return '<span class="badge b-benign">✔️ Benign</span>';
 }
 function httpClassOf(st) {
   if (st === null || st === undefined || st === "") return "ERR";
@@ -1104,7 +1104,7 @@ function renderHistory() {
         <button class="del-icon" title="ลบไฟล์นี้" onclick="event.stopPropagation(); deleteReport('${esc(item.filename)}')">🗑️</button>
       </div>
       <div class="hist-meta">
-        <span>🚨${item.phishing} ⚠️${item.suspicious} ✅${item.benign}</span>
+        <span>🚨${item.phishing} ⚠️${item.suspicious} ✔️${item.benign}</span>
         <span>${esc(item.mtime.slice(5, 16))}</span>
       </div>
     </div>
@@ -1228,7 +1228,7 @@ function renderCandidates() {
     return sortAsc ? va - vb : vb - va;
   });
 
-  document.getElementById('candTitle').textContent = `📋 โดเมนที่ประเมิน (${indexed.length} รายการ — คลิกแถวเพื่อเจาะลึก)`;
+  document.getElementById('candTitle').textContent = `📒โดเมนที่ประเมิน (${indexed.length} รายการ — คลิกแถวเพื่อเจาะลึก)`;
   document.getElementById('candBody').innerHTML = indexed.length ? indexed.map(({c, idx}) => {
     const dom = String(c.domain || '').replace(/\./g, '[.]');
     const ev = c.evidence || {};
@@ -1303,11 +1303,11 @@ function openInspector(idx) {
       <div class="kv-grid">${bdRows}</div>
     </div>
     <div class="d-section">
-      <div class="d-title">🛡️ ผลตรวจจาก Threat Intel Providers (${providers.length})</div>
+      <div class="d-title">🆔ผลตรวจจาก Threat Intel Providers (${providers.length})</div>
       <div class="prov-grid">${provHtml}</div>
     </div>
     <div class="d-section">
-      <div class="d-title">⚡ สัญญาณ Heuristics ที่ตรวจเจอ</div>
+      <div class="d-title">💢 สัญญาณ Heuristics ที่ตรวจเจอ</div>
       <div class="prov-grid">${heurHtml}</div>
     </div>
   `;
@@ -1323,14 +1323,14 @@ function openModal(src) {
 function downloadFile(kind) {
   if (!currentFile) return;
   window.location.href = `/api/download?file=${encodeURIComponent(currentFile)}&kind=${encodeURIComponent(kind)}`;
-  showToast(`⬇️ กำลังดาวน์โหลดไฟล์ ${kind.toUpperCase()}...`);
+  showToast(`👇 กำลังดาวน์โหลดไฟล์ ${kind.toUpperCase()}...`);
 }
 
 function copyBlocklist() {
   if (!currentData || !currentData.iocs) return;
   const lines = [...(currentData.iocs.domains || []), ...(currentData.iocs.ips || [])];
   if (!lines.length) return showToast('ไม่มีรายการ Blocklist ในไฟล์นี้');
-  navigator.clipboard.writeText(lines.join('\n')).then(() => showToast(`📋 คัดลอก Blocklist ${lines.length} รายการแล้ว!`));
+  navigator.clipboard.writeText(lines.join('\n')).then(() => showToast(`📒 คัดลอก Blocklist ${lines.length} รายการแล้ว!`));
 }
 
 function quickScan(domain) {
@@ -1368,7 +1368,7 @@ async function runCheckLive() {
   });
   const data = await res.json();
   if (!res.ok) return showToast('❌ ' + (data.error || 'เริ่มเช็ก 200/404 ไม่สำเร็จ'));
-  showToast('✅ กำลังเช็ก HTTP 200 / ตัด 404...');
+  showToast('✔️ กำลังเช็ก HTTP 200 / ตัด 404...');
   startPolling();
 }
 
@@ -1386,7 +1386,7 @@ async function pollStatus() {
   document.getElementById('batchBtn').disabled = st.running;
   document.getElementById('logTitle').textContent = st.running
     ? `⚙️ กำลังรัน ${st.task_type}: ${st.target}`
-    : `✅ เสร็จสิ้น ${st.task_type}: ${st.target} (Exit: ${st.exit_code})`;
+    : `✔️ เสร็จสิ้น ${st.task_type}: ${st.target} (Exit: ${st.exit_code})`;
   document.getElementById('logStatus').textContent = st.running ? `เริ่มเวลา ${st.started_at}` : `จบเวลา ${st.finished_at}`;
   const pre = document.getElementById('logOut');
   pre.textContent = (st.logs || []).join('\n');
@@ -1394,7 +1394,7 @@ async function pollStatus() {
 
   if (!st.running) {
     clearInterval(pollTimer); pollTimer = null;
-    showToast(`✅ งาน ${st.task_type} เสร็จเรียบร้อย!`);
+    showToast(`✔️ งาน ${st.task_type} เสร็จเรียบร้อย!`);
     await loadHistory(false);
     if (historyList.length) loadReport(historyList[0].filename);
   }
@@ -1591,7 +1591,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target=fname,
             )
             if not ok:
-                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
+                self._send_json({"error": "มีงานกำลังรันอยู่นะครับ ใจเย็นๆ รอให้เสร็จก่อนนะครับ"}, status=409)
                 return
             self._send_json({"started": True, "file": fname})
             return
