@@ -1,8 +1,10 @@
+import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, timezone
 from functools import lru_cache
+import glob
 import hashlib
 import io
 import ipaddress
@@ -82,6 +84,25 @@ PARKING_HOSTS = (
     "hugedomains.com",
     "bodis.com",
     "parkingcrew.net",
+)
+
+SOFT_404_MARKERS = (
+    "404 not found",
+    "error 404",
+    "404 error",
+    "404 -",
+    "page not found",
+    "site not found",
+    "file not found",
+    "domain not found",
+    "deployment not found",
+    "this page could not be found",
+    "the requested url was not found",
+    "there isn't a github pages site here",
+    "project not found",
+    "ไม่พบหน้าที่ต้องการ",
+    "ไม่พบหน้านี้",
+    "ขออภัย ไม่พบหน้า",
 )
 
 PARKED_DOMAIN_MARKERS = (
@@ -307,6 +328,19 @@ def _static_redirect_target(html: str, base_url: str) -> Optional[str]:
         return (urlparse(resolved).hostname or "").lower() or None
     except Exception:
         return None
+
+
+def _is_soft_404(html: str, visible_text: str) -> bool:
+    """ตรวจจับหน้า Soft-404 (เว็บตอบ 200 OK แต่เนื้อหาแจ้งว่า 404 / ไม่พบหน้าเว็บ)"""
+    if not html:
+        return False
+    title_lc = (extract_title(html) or "").lower()
+    if any(m in title_lc for m in SOFT_404_MARKERS):
+        return True
+    vis_lc = (visible_text or "").lower().strip()
+    if len(vis_lc) < 800 and any(m in vis_lc for m in SOFT_404_MARKERS):
+        return True
+    return False
 
 
 def _is_parked_domain(text_lc: str) -> bool:
@@ -750,6 +784,21 @@ def _process_candidate(
             "_console_steps": console_steps,
         }
 
+    # Soft-404 filter: ตัดหน้าที่ตอบ 200 แต่เนื้อหาแจ้งว่า 404 / ไม่พบหน้าเว็บ (ยกเว้นมีฟอร์มรหัสผ่าน)
+    if (
+        http_reachable
+        and _is_soft_404(cand_text, visible_text)
+        and not has_password_field
+        and not login_form_found
+    ):
+        return {
+            "domain": cand_domain,
+            "resolved_ip": ip,
+            "_skipped": True,
+            "_skip_reason": "Soft-404 (หน้าเว็บแจ้งว่าไม่พบข้อมูล / 404)",
+            "_console_steps": console_steps,
+        }
+
     # 4. Security providers (parallel)
     providers = _provider_checks(
         cand_url,
@@ -1059,6 +1108,10 @@ def _extract_iocs(
         cand_fav = fav_info.get("candidate_hash")
         fav_hash_str = str(cand_fav).strip() if cand_fav is not None else ""
 
+        liveness_info = evidence.get("liveness") or {}
+        http_status_val = liveness_info.get("http_status")
+        http_status_str = str(http_status_val) if http_status_val is not None else ""
+
         asn_val = ip_meta.get("asn", "")
         isp_val = ip_meta.get("isp", "")
         country_val = ip_meta.get("country", "")
@@ -1081,6 +1134,7 @@ def _extract_iocs(
                     ),
                     "verdict": label,
                     "score": score,
+                    "http_status": http_status_str,
                     "discovery_source": discovery_source,
                     "sources": sources_str,
                     "asn": asn_val,
@@ -1153,6 +1207,7 @@ def _export_ioc_files(
                 "defanged",
                 "verdict",
                 "score",
+                "http_status",
                 "discovery_source",
                 "sources",
                 "asn",
@@ -1237,27 +1292,147 @@ def _send_telegram_alert(
     except Exception as e:
         return {"sent": False, "reason": str(e)}
 
-def main():
-    started_at = datetime.now(timezone.utc).isoformat()
+def _capture_phishing_screenshots(
+    evaluated_results: List[Dict[str, Any]],
+    output_dir: str = os.path.join("data", "screenshots"),
+    timestamp: Optional[str] = None,
+    timeout_ms: int = 10000,
+) -> List[str]:
+    """แคปภาพหน้าจออัตโนมัติเฉพาะเว็บที่ตอบ HTTP 200 และถูกจัดเป็น Phishing"""
+    targets = []
+    for item in evaluated_results or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("label") or "").strip().lower() != "phishing":
+            continue
+        liveness = (item.get("evidence") or {}).get("liveness") or {}
+        status = liveness.get("http_status")
+        domain = str(item.get("domain") or "").strip().lower()
+        if domain and isinstance(status, int) and 200 <= status < 300:
+            targets.append((item, domain, f"https://{domain}/"))
 
-    print("🚀 เริ่มต้นระบบตรวจจับเว็บไซต์ฟิชชิ่ง")
-    print("=" * 50)
+    if not targets:
+        return []
 
     try:
-        user_input = input("🔗 กรุณาใส่ URL ของแบรนด์ที่ต้องการตรวจสอบ: ").strip()
-    except EOFError:
-        user_input = ""
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        print("⚠️ ข้ามการแคป Screenshot (ยังไม่ได้ติดตั้ง playwright)")
+        return []
 
-    if not user_input:
-        print("❌ ไม่ได้ระบุ URL")
-        return
+    os.makedirs(output_dir, exist_ok=True)
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    saved_paths: List[str] = []
+
+    print(f"📸 กำลังแคปภาพหลักฐานเว็บ Phishing (HTTP 200) จำนวน {len(targets)} เว็บ...")
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(
+                    user_agent=DEFAULT_UA,
+                    locale="th-TH",
+                    viewport={"width": 1280, "height": 800},
+                    ignore_https_errors=True,
+                )
+                for item, domain, url in targets:
+                    safe_dom = re.sub(r"[^a-zA-Z0-9._-]", "_", domain)
+                    shot_path = os.path.join(output_dir, f"{safe_dom}_{ts}.png")
+                    page = context.new_page()
+                    try:
+                        page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
+                        page.wait_for_timeout(2000)
+                        page.screenshot(path=shot_path, full_page=False)
+                        item.setdefault("evidence", {})["screenshot_path"] = shot_path
+                        saved_paths.append(shot_path)
+                        print(f"   ✅ แคปสำเร็จ: {shot_path}")
+                    except Exception as e:
+                        item.setdefault("evidence", {})["screenshot_error"] = str(e)
+                        print(f"   ⚠️ แคปไม่สำเร็จ ({domain}): {_short_fetch_error(e)}")
+                    finally:
+                        page.close()
+                context.close()
+            finally:
+                browser.close()
+    except Exception as e:
+        print(f"⚠️ ไม่สามารถเปิด Chromium สำหรับแคป Screenshot ได้: {e}")
+
+    return saved_paths
+
+def _diff_new_iocs(
+    target_domain: str,
+    iocs_data: Dict[str, Any],
+    data_dir: str = "data",
+    timestamp: Optional[str] = None,
+) -> Dict[str, Any]:
+    """เทียบ IOC รอบนี้กับไฟล์ผลลัพธ์รอบก่อนหน้า เพื่อคัดเฉพาะโดเมนเสี่ยงที่เพิ่งโผล่มาใหม่"""
+    safe_target = re.sub(r"[^a-zA-Z0-9._-]", "_", (target_domain or "").strip())
+    pattern = os.path.join(data_dir, f"results_{safe_target}_*.json")
+    prev_files = sorted(glob.glob(pattern), key=os.path.getmtime)
+
+    current_domains = sorted(set(iocs_data.get("domains") or []))
+    if not prev_files:
+        return {
+            "previous_report": None,
+            "new_domains": current_domains,
+            "defanged_new_domains": [_defang_ioc(d) for d in current_domains],
+            "known_domains": [],
+            "new_count": len(current_domains),
+            "known_count": 0,
+            "new_ioc_file": None,
+        }
+
+    latest_prev = prev_files[-1]
+    prev_domains: Set[str] = set()
+    try:
+        with open(latest_prev, "r", encoding="utf-8") as f:
+            prev_data = json.load(f)
+        prev_iocs = prev_data.get("iocs") or {}
+        for d in prev_iocs.get("domains") or []:
+            if isinstance(d, str) and d.strip():
+                prev_domains.add(d.strip().lower())
+        if not prev_domains:
+            for c in prev_data.get("candidates") or []:
+                if isinstance(c, dict) and str(c.get("label") or "").lower() in ("phishing", "suspicious"):
+                    dom = str(c.get("domain") or "").strip().lower()
+                    if dom:
+                        prev_domains.add(dom)
+    except Exception:
+        prev_domains = set()
+
+    new_domains = sorted(d for d in current_domains if d not in prev_domains)
+    known_domains = sorted(d for d in current_domains if d in prev_domains)
+
+    new_ioc_file: Optional[str] = None
+    if new_domains:
+        ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+        new_ioc_file = os.path.join(data_dir, f"ioc_new_{safe_target}_{ts}.txt")
+        with open(new_ioc_file, "w", encoding="utf-8") as f:
+            f.write(f"# Newly discovered risky domains for {target_domain}\n")
+            f.write(f"# Compared against: {os.path.basename(latest_prev)}\n")
+            f.write(f"# Generated at: {datetime.now(timezone.utc).isoformat()}\n\n")
+            for d in new_domains:
+                f.write(f"{d}\n")
+
+    return {
+        "previous_report": os.path.basename(latest_prev),
+        "new_domains": new_domains,
+        "defanged_new_domains": [_defang_ioc(d) for d in new_domains],
+        "known_domains": known_domains,
+        "new_count": len(new_domains),
+        "known_count": len(known_domains),
+        "new_ioc_file": new_ioc_file,
+    }
+
+def _scan_single_target(user_input: str) -> Optional[Dict[str, Any]]:
+    started_at = datetime.now(timezone.utc).isoformat()
 
     try:
         official_url, official_domain = normalize_url(user_input)
         official_host = (urlparse(official_url).hostname or "").lower()
     except Exception as e:
-        print(f"❌ URL ไม่ถูกต้อง: {e}")
-        return
+        print(f"❌ URL ไม่ถูกต้อง ({user_input}): {e}")
+        return None
 
     brand_label = _brand_label(official_domain)
     official_registrable = _registrable(official_domain)
@@ -1418,7 +1593,6 @@ def main():
             pass
 
     # Final dedupe & relevance sort
-    # สำหรับ free hosting (เช่น kbank-th.web.app กับ kbank-login.web.app) ใช้ชื่อเต็มเป็น dedupe key
     filtered_candidates: List[Dict[str, Any]] = []
     seen_candidate_keys: Set[str] = set()
     for cand in candidates:
@@ -1541,16 +1715,36 @@ def main():
     data_dir = "data"
     os.makedirs(data_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = os.path.join(data_dir, f"results_{official_domain}_{timestamp}.json")
+    safe_target = re.sub(r"[^a-zA-Z0-9._-]", "_", official_domain)
+    filename = os.path.join(data_dir, f"results_{safe_target}_{timestamp}.json")
+
+    # แคป Screenshot หลักฐานอัตโนมัติ (เฉพาะเว็บ Phishing ที่ตอบ HTTP 200)
+    screenshot_paths = _capture_phishing_screenshots(
+        results,
+        output_dir=os.path.join(data_dir, "screenshots"),
+        timestamp=timestamp,
+    )
 
     # สกัดและ Export IOC (เฉพาะ Phishing / Suspicious) สำหรับทีม SOC
     iocs_data = _extract_iocs(results)
+
+    # เทียบ IOC รอบนี้กับไฟล์รอบก่อนหน้าเพื่อคัดเฉพาะโดเมนเสี่ยงที่เพิ่งโผล่มาใหม่
+    diff_info = _diff_new_iocs(
+        official_domain,
+        iocs_data,
+        data_dir=data_dir,
+        timestamp=timestamp,
+    )
+    iocs_data["diff"] = diff_info
+
     ioc_files = _export_ioc_files(
         iocs_data,
         official_domain,
         output_dir=data_dir,
         timestamp=timestamp,
     )
+    if diff_info.get("new_ioc_file"):
+        ioc_files["new_only_txt"] = diff_info["new_ioc_file"]
 
     telegram_status = _send_telegram_alert(official_domain, summary, iocs_data)
 
@@ -1565,6 +1759,7 @@ def main():
             "skipped_registered_domains": skipped_registered,
             "summary": summary,
             "ioc_exports": ioc_files,
+            "screenshots": screenshot_paths,
             "telegram_alert": telegram_status,
             "timestamps": {
                 "started_at": started_at,
@@ -1582,6 +1777,8 @@ def main():
     print(f"📁 ไฟล์รายงาน JSON: {filename}")
     print(f"📄 ไฟล์ IOC (CSV): {ioc_files['csv']}")
     print(f"🚫 ไฟล์ IOC Blocklist (TXT): {ioc_files['txt']}")
+    if diff_info.get("new_ioc_file"):
+        print(f"🆕 ไฟล์ IOC ใหม่เฉพาะรอบนี้ (TXT): {diff_info['new_ioc_file']}")
     print("\n📈 สรุปผลการตรวจสอบ:")
     print(f"   - โดเมนที่ค้นพบทั้งหมด: {summary['total_discovered']} (ตัดออก/ไม่ผ่านเกณฑ์: {summary['skipped']})")
     print(f"   - โดเมนที่ประเมินผล: {summary['total_candidates']}")
@@ -1595,8 +1792,137 @@ def main():
         f"IP: {ioc_summary.get('unique_ips', 0)}, "
         f"SSL SHA-256: {ioc_summary.get('unique_ssl_sha256', 0)})"
     )
+    if diff_info.get("previous_report"):
+        print(
+            f"   - 🆕 เทียบกับรอบก่อน ({diff_info['previous_report']}): "
+            f"โดเมนเสี่ยงใหม่ {diff_info['new_count']} | เดิม {diff_info['known_count']}"
+        )
+    if screenshot_paths:
+        print(f"   - 📸 แคปภาพหลักฐาน Phishing (HTTP 200): {len(screenshot_paths)} ภาพ -> {os.path.join(data_dir, 'screenshots')}")
     if telegram_status.get("sent"):
         print("   - 📲 ส่งแจ้งเตือน IOC เข้า Telegram เรียบร้อยแล้ว")
+
+    return {
+        "brand": official_domain,
+        "summary": summary,
+        "ioc_records": iocs_data.get("records") or [],
+        "new_domains": diff_info.get("new_domains") or [],
+        "files": ioc_files,
+        "json_file": filename,
+    }
+
+
+def _run_batch(batch_file: str) -> None:
+    if not os.path.exists(batch_file):
+        print(f"❌ ไม่พบไฟล์รายการโดเมน: {batch_file}")
+        return
+
+    targets: List[str] = []
+    with open(batch_file, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw or raw.startswith("#"):
+                continue
+            targets.append(raw)
+
+    if not targets:
+        print(f"❌ ไม่มีรายชื่อโดเมนในไฟล์ {batch_file}")
+        return
+
+    print(f"📦 โหมด Batch Scan: พบเป้าหมายทั้งหมด {len(targets)} แบรนด์จาก {batch_file}")
+    print("=" * 60)
+
+    all_ioc_rows: List[Dict[str, Any]] = []
+    batch_summaries: List[Dict[str, Any]] = []
+
+    for idx, target in enumerate(targets, start=1):
+        print(f"\n[{idx}/{len(targets)}] 🎯 เริ่มสแกนเป้าหมาย: {target}")
+        print("-" * 60)
+        res = _scan_single_target(target)
+        if not res:
+            continue
+        batch_summaries.append(res)
+        for rec in res.get("ioc_records") or []:
+            row = dict(rec)
+            row["target_brand"] = res["brand"]
+            all_ioc_rows.append(row)
+
+    data_dir = "data"
+    os.makedirs(data_dir, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    master_csv = os.path.join(data_dir, f"batch_ioc_{ts}.csv")
+
+    with open(master_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "target_brand",
+                "type",
+                "indicator",
+                "defanged",
+                "verdict",
+                "score",
+                "http_status",
+                "discovery_source",
+                "sources",
+                "asn",
+                "isp",
+                "country",
+                "tls_sha256",
+                "observed_at",
+            ],
+        )
+        writer.writeheader()
+        for row in all_ioc_rows:
+            writer.writerow(row)
+
+    total_phish = sum(b["summary"]["phishing"] for b in batch_summaries)
+    total_susp = sum(b["summary"]["suspicious"] for b in batch_summaries)
+    total_new = sum(len(b["new_domains"]) for b in batch_summaries)
+
+    print("\n" + "=" * 60)
+    print(f"🏁 Batch Scan เสร็จสิ้น ({len(batch_summaries)}/{len(targets)} แบรนด์)")
+    print(f"   - 🚨 ฟิชชิ่งรวม: {total_phish} | ⚠️ น่าสงสัยรวม: {total_susp} | 🆕 โดเมนเสี่ยงใหม่: {total_new}")
+    print(f"   - 📄 ไฟล์รวม IOC ทั้งหมด (CSV): {master_csv}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="ระบบตรวจจับเว็บไซต์ฟิชชิ่งและสกัด IOC เชิงรุกสำหรับทีม SOC"
+    )
+    parser.add_argument(
+        "--domain",
+        "-d",
+        help="ระบุโดเมนเป้าหมายตรง ๆ โดยไม่ต้องพิมพ์ตอนรัน (เช่น --domain kasikornbank.com)",
+    )
+    parser.add_argument(
+        "--batch",
+        "-b",
+        help="ระบุไฟล์รายชื่อโดเมนหลายแบรนด์เพื่อสแกนพร้อมกัน (เช่น --batch targets.txt)",
+    )
+    args = parser.parse_args()
+
+    print("🚀 เริ่มต้นระบบตรวจจับเว็บไซต์ฟิชชิ่ง")
+    print("=" * 50)
+
+    if args.batch:
+        _run_batch(args.batch)
+        return
+
+    if args.domain:
+        _scan_single_target(args.domain.strip())
+        return
+
+    try:
+        user_input = input("🔗 กรุณาใส่ URL ของแบรนด์ที่ต้องการตรวจสอบ: ").strip()
+    except EOFError:
+        user_input = ""
+
+    if not user_input:
+        print("❌ ไม่ได้ระบุ URL")
+        return
+
+    _scan_single_target(user_input)
 
 
 if __name__ == "__main__":
