@@ -1553,7 +1553,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target=domain,
             )
             if not ok:
-                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
+                self._send_json({"error": "มีงานกำลังรันอยู่นะครับ ใจเย็นๆ รอให้เสร็จก่อนนะครับ"}, status=409)
                 return
             self._send_json({"started": True, "domain": domain})
             return
@@ -1570,7 +1570,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target="targets.txt",
             )
             if not ok:
-                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
+                self._send_json({"error": "มีงานกำลังรันอยู่นะครับ ใจเย็นๆ รอให้เสร็จก่อนนะครับ"}, status=409)
                 return
             self._send_json({"started": True})
             return
