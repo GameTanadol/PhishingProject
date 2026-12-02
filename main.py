@@ -330,6 +330,27 @@ def _static_redirect_target(html: str, base_url: str) -> Optional[str]:
         return None
 
 
+def _http_status_class(status_code: Optional[int]) -> str:
+    """จัดกลุ่ม HTTP Status Code เป็น 1xx / 2xx / 3xx / 4xx / 5xx / ERR"""
+    if status_code is None:
+        return "ERR"
+    try:
+        code_int = int(status_code)
+    except Exception:
+        return "ERR"
+    if 100 <= code_int < 200:
+        return "1xx"
+    if 200 <= code_int < 300:
+        return "2xx"
+    if 300 <= code_int < 400:
+        return "3xx"
+    if 400 <= code_int < 500:
+        return "4xx"
+    if 500 <= code_int < 600:
+        return "5xx"
+    return "ERR"
+
+
 def _is_soft_404(html: str, visible_text: str) -> bool:
     """ตรวจจับหน้า Soft-404 (เว็บตอบ 200 OK แต่เนื้อหาแจ้งว่า 404 / ไม่พบหน้าเว็บ)"""
     if not html:
@@ -640,15 +661,22 @@ def _process_candidate(
     )
     cand_text = cand_text or ""
 
+    http_class = _http_status_class(status_code)
     http_reachable = (
         dns_resolves
         and status_code is not None
         and 200 <= status_code < 400
     )
+    has_http_response = (
+        dns_resolves
+        and status_code is not None
+        and 100 <= status_code < 600
+    )
 
     liveness = {
         "dns_resolves": dns_resolves,
         "http_status": status_code,
+        "http_class": http_class,
         "http_reachable": http_reachable,
         "fetch_error": fetch_err,
         "web_access_failed": not http_reachable,
@@ -658,11 +686,11 @@ def _process_candidate(
 
     err_lc = (fetch_err or "").lower()
     is_ssl_error = any(k in err_lc for k in ("ssl", "certificate", "handshake"))
-    is_bot_blocked = status_code in (401, 403, 418, 429)
-    should_analyze = http_reachable or (dns_resolves and (is_bot_blocked or is_ssl_error))
+    # รองรับการตรวจจับทุกช่วง HTTP Status (1xx, 2xx, 3xx, 4xx, 5xx) และ SSL error
+    # ตัดออกเฉพาะโดเมนที่ DNS ไม่ตอบหรือเชื่อมต่อไม่ติดจริง ๆ (Timeout / Connection refused)
+    should_analyze = has_http_response or (dns_resolves and is_ssl_error)
 
-    # 1. Liveness filter: ตัดออกเฉพาะโดเมนที่เข้าไม่ได้จริง (DNS fail / Timeout / 404 / 5xx)
-    # ส่วน 401/403/418/429 หรือ SSL error ยังส่งตรวจ Providers + DNS Blocklist + WHOIS/RDAP ต่อ
+    # 1. Liveness filter: ตัดออกเฉพาะโดเมนที่ไม่มีการตอบกลับใด ๆ จากเซิร์ฟเวอร์
     if not should_analyze:
         return {
             "domain": cand_domain,
@@ -784,20 +812,14 @@ def _process_candidate(
             "_console_steps": console_steps,
         }
 
-    # Soft-404 filter: ตัดหน้าที่ตอบ 200 แต่เนื้อหาแจ้งว่า 404 / ไม่พบหน้าเว็บ (ยกเว้นมีฟอร์มรหัสผ่าน)
-    if (
+    # บันทึกสถานะ Soft-404 ไว้ใน liveness เพื่อให้ตรวจสอบหรือกรองออกด้วย check_live.py ได้
+    is_soft_404 = bool(
         http_reachable
         and _is_soft_404(cand_text, visible_text)
         and not has_password_field
         and not login_form_found
-    ):
-        return {
-            "domain": cand_domain,
-            "resolved_ip": ip,
-            "_skipped": True,
-            "_skip_reason": "Soft-404 (หน้าเว็บแจ้งว่าไม่พบข้อมูล / 404)",
-            "_console_steps": console_steps,
-        }
+    )
+    liveness["is_soft_404"] = is_soft_404
 
     # 4. Security providers (parallel)
     providers = _provider_checks(
