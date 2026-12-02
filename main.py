@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
 import io
 import ipaddress
 import json
@@ -254,6 +255,34 @@ def _resolve_ip(domain: str) -> Optional[str]:
         return None
 
 
+@lru_cache(maxsize=2048)
+def _ip_enrichment(ip: str) -> Dict[str, str]:
+    """ดึงข้อมูล ASN, ISP/Hosting และประเทศของ IP (สำหรับแนบเป็นหลักฐาน IOC)"""
+    if not ip:
+        return {}
+    try:
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved:
+            return {}
+    except ValueError:
+        return {}
+    try:
+        resp, status, err = fetch_json(
+            f"http://ip-api.com/json/{ip}?fields=status,country,countryCode,isp,org,as",
+            timeout=4,
+            retries=0,
+        )
+        if err or status != 200 or not isinstance(resp, dict) or resp.get("status") != "success":
+            return {}
+        return {
+            "asn": str(resp.get("as") or "").strip(),
+            "isp": str(resp.get("isp") or resp.get("org") or "").strip(),
+            "country": str(resp.get("countryCode") or resp.get("country") or "").strip(),
+        }
+    except Exception:
+        return {}
+
+
 def _redirect_final_host(url: str, timeout: float = REDIRECT_TIMEOUT) -> Optional[str]:
     try:
         with requests.Session() as sess:
@@ -332,6 +361,9 @@ def _tls_meta(domain: str, timeout: float = TLS_TIMEOUT) -> Dict[str, Any]:
         with socket.create_connection((domain, 443), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
                 cert = ssock.getpeercert() or {}
+                der_cert = ssock.getpeercert(binary_form=True)
+        if der_cert:
+            out["sha256_fingerprint"] = hashlib.sha256(der_cert).hexdigest().upper()
         issuer = cert.get("issuer")
         not_before = cert.get("notBefore")
         out["issuer"] = issuer
@@ -956,10 +988,11 @@ def _extract_iocs(
     evaluated_results: List[Dict[str, Any]],
     include_labels: tuple = ("phishing", "suspicious"),
 ) -> Dict[str, Any]:
-    """สกัด IOC (Domain, URL, IP, Favicon Hash) จากผลประเมินที่เป็น Phishing / Suspicious"""
+    """สกัด IOC (Domain, URL, IP, SSL SHA-256, Favicon Hash) พร้อม ASN/ISP/Country"""
     domains: Set[str] = set()
     urls: Set[str] = set()
     ips: Set[str] = set()
+    ssl_hashes: Set[str] = set()
     favicon_hashes: Set[str] = set()
     records: List[Dict[str, Any]] = []
     seen_records: Set[tuple] = set()
@@ -1008,16 +1041,27 @@ def _extract_iocs(
             if u_str and u_str not in item_urls:
                 item_urls.append(u_str)
 
-        # ดึง IP จาก evidence
+        # ดึง IP และ enrich ข้อมูล ASN / ISP / Country
         item_ips: Set[str] = set()
         resolved_ip = evidence.get("resolved_ip")
+        ip_meta: Dict[str, str] = {}
         if isinstance(resolved_ip, str) and resolved_ip.strip():
-            item_ips.add(resolved_ip.strip())
+            ip_clean = resolved_ip.strip()
+            item_ips.add(ip_clean)
+            ip_meta = _ip_enrichment(ip_clean)
+
+        # ดึง SSL SHA-256 Fingerprint
+        tls_info = evidence.get("tls") or {}
+        tls_sha256 = str(tls_info.get("sha256_fingerprint") or "").strip()
 
         # ดึง Favicon Hash (กรณีจับได้)
         fav_info = evidence.get("favicon") or {}
         cand_fav = fav_info.get("candidate_hash")
         fav_hash_str = str(cand_fav).strip() if cand_fav is not None else ""
+
+        asn_val = ip_meta.get("asn", "")
+        isp_val = ip_meta.get("isp", "")
+        country_val = ip_meta.get("country", "")
 
         def _add_record(ioc_type: str, raw_val: str) -> None:
             if not raw_val:
@@ -1039,6 +1083,10 @@ def _extract_iocs(
                     "score": score,
                     "discovery_source": discovery_source,
                     "sources": sources_str,
+                    "asn": asn_val,
+                    "isp": isp_val,
+                    "country": country_val,
+                    "tls_sha256": tls_sha256,
                     "observed_at": now_iso,
                 }
             )
@@ -1052,6 +1100,9 @@ def _extract_iocs(
         for ip_val in sorted(item_ips):
             ips.add(ip_val)
             _add_record("ip", ip_val)
+        if tls_sha256:
+            ssl_hashes.add(tls_sha256)
+            _add_record("ssl_sha256", tls_sha256)
         if fav_hash_str:
             favicon_hashes.add(fav_hash_str)
             _add_record("favicon_hash", fav_hash_str)
@@ -1063,6 +1114,7 @@ def _extract_iocs(
             "unique_domains": len(domains),
             "unique_urls": len(urls),
             "unique_ips": len(ips),
+            "unique_ssl_sha256": len(ssl_hashes),
             "unique_favicon_hashes": len(favicon_hashes),
             "total_iocs": len(records),
         },
@@ -1071,6 +1123,7 @@ def _extract_iocs(
         "urls": sorted(urls),
         "defanged_urls": [_defang_ioc(u) for u in sorted(urls)],
         "ips": sorted(ips),
+        "ssl_sha256": sorted(ssl_hashes),
         "favicon_hashes": sorted(favicon_hashes),
         "records": records,
     }
@@ -1102,6 +1155,10 @@ def _export_ioc_files(
                 "score",
                 "discovery_source",
                 "sources",
+                "asn",
+                "isp",
+                "country",
+                "tls_sha256",
                 "observed_at",
             ],
         )
@@ -1121,9 +1178,64 @@ def _export_ioc_files(
         f.write("\n# --- URLS ---\n")
         for u in iocs.get("urls", []):
             f.write(f"{u}\n")
+        f.write("\n# --- SSL SHA-256 ---\n")
+        for h in iocs.get("ssl_sha256", []):
+            f.write(f"{h}\n")
 
     return {"csv": csv_path, "txt": txt_path}
 
+
+def _send_telegram_alert(
+    target_domain: str,
+    summary: Dict[str, Any],
+    iocs: Dict[str, Any],
+    bot_token: str = "",
+    chat_id: str = "",
+    max_items: int = 10,
+) -> Dict[str, Any]:
+    """ส่งแจ้งเตือน IOC (แบบ Defang) เข้า Telegram อัตโนมัติเมื่อตั้งค่าใน .env"""
+    token = (bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
+    cid = (chat_id or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not cid:
+        return {"sent": False, "reason": "telegram_not_configured"}
+
+    domain_records = [
+        r for r in (iocs.get("records") or []) if r.get("type") == "domain"
+    ]
+    if not domain_records:
+        return {"sent": False, "reason": "no_risky_iocs"}
+
+    lines = [
+        f"🚨 Phishing/IOC Alert: {target_domain}",
+        (
+            f"Phishing: {summary.get('phishing', 0)} | "
+            f"Suspicious: {summary.get('suspicious', 0)} | "
+            f"IOCs: {iocs.get('summary', {}).get('total_iocs', 0)}"
+        ),
+        "",
+        "Top Flagged Domains (Defanged):",
+    ]
+    for rec in domain_records[:max_items]:
+        icon = "🚨" if str(rec.get("verdict", "")).lower() == "phishing" else "⚠️"
+        loc = " / ".join(x for x in (rec.get("country"), rec.get("isp")) if x)
+        loc_txt = f" [{loc}]" if loc else ""
+        lines.append(
+            f"{icon} {rec.get('defanged')} ({rec.get('score')}/100){loc_txt}"
+        )
+    if len(domain_records) > max_items:
+        lines.append(f"... และอีก {len(domain_records) - max_items} โดเมนในไฟล์ CSV")
+
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": cid, "text": "\n".join(lines)},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            return {"sent": True}
+        return {"sent": False, "reason": f"http_{resp.status_code}"}
+    except Exception as e:
+        return {"sent": False, "reason": str(e)}
 
 def main():
     started_at = datetime.now(timezone.utc).isoformat()
@@ -1440,6 +1552,8 @@ def main():
         timestamp=timestamp,
     )
 
+    telegram_status = _send_telegram_alert(official_domain, summary, iocs_data)
+
     finished_at = datetime.now(timezone.utc).isoformat()
     out: Dict[str, Any] = {
         "brand": official_domain,
@@ -1451,6 +1565,7 @@ def main():
             "skipped_registered_domains": skipped_registered,
             "summary": summary,
             "ioc_exports": ioc_files,
+            "telegram_alert": telegram_status,
             "timestamps": {
                 "started_at": started_at,
                 "finished_at": finished_at,
@@ -1477,8 +1592,11 @@ def main():
         f"   - 🎯 IOC ที่สกัดได้: {ioc_summary.get('total_iocs', 0)} รายการ "
         f"(Domain: {ioc_summary.get('unique_domains', 0)}, "
         f"URL: {ioc_summary.get('unique_urls', 0)}, "
-        f"IP: {ioc_summary.get('unique_ips', 0)})"
+        f"IP: {ioc_summary.get('unique_ips', 0)}, "
+        f"SSL SHA-256: {ioc_summary.get('unique_ssl_sha256', 0)})"
     )
+    if telegram_status.get("sent"):
+        print("   - 📲 ส่งแจ้งเตือน IOC เข้า Telegram เรียบร้อยแล้ว")
 
 
 if __name__ == "__main__":
