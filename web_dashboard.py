@@ -212,7 +212,7 @@ def _run_background_cmd(cmd: List[str], task_type: str, target: str) -> bool:
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="th" data-theme="sage">
+<html lang="th" data-theme="sage" data-mode="light">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -436,6 +436,95 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="violet"] th { background: rgba(52,28,103,0.65); color: #C4AEF4; }
   [data-theme="violet"] .drawer { background: #341C67; color: #F6F2FF; }
   [data-theme="violet"] .toast { background: #341C67; color: #DCCE40; border-color: #DCCE40; }
+
+  /* === สลับพื้นหลัง สว่าง (light) / มืด (dark) ใช้ได้กับทุกธีมสี === */
+  [data-mode="dark"][data-theme="sage"] {
+    --bg: #161C14;
+    --bg-g1: rgba(123, 150, 105, 0.22);
+    --bg-g2: rgba(108, 132, 128, 0.16);
+    --bg-g3: rgba(64, 78, 59, 0.20);
+    --aside: #242E21;
+    --panel: rgba(33, 42, 30, 0.92);
+    --panel2: rgba(48, 60, 44, 0.85);
+    --border: rgba(186, 200, 177, 0.22);
+    --text: #EEF2EC;
+    --muted: #BAC8B1;
+    --red: #FB7185;
+    --amber: #FBBF24;
+    --green: #86EFAC;
+    --cyan: #94B8B2;
+  }
+  [data-mode="dark"][data-theme="sage"] .drawer { background: #1E271B; color: #EEF2EC; }
+  [data-mode="dark"][data-theme="sage"] th { background: rgba(186, 200, 177, 0.12); color: #BAC8B1; }
+
+  [data-mode="dark"][data-theme="amber"] {
+    --bg: #181816;
+    --bg-g1: rgba(221, 112, 11, 0.18);
+    --bg-g2: rgba(252, 248, 216, 0.08);
+    --bg-g3: rgba(124, 125, 117, 0.15);
+    --aside: #262723;
+    --panel: rgba(34, 35, 31, 0.92);
+    --panel2: rgba(49, 50, 45, 0.85);
+    --border: rgba(173, 172, 167, 0.24);
+    --text: #F5F4EE;
+    --muted: #C6C5BE;
+    --red: #FB7185;
+    --amber: #FF9F43;
+    --green: #6EE7B7;
+    --cyan: #FCF8D8;
+  }
+  [data-mode="dark"][data-theme="amber"] .drawer { background: #20211D; color: #F5F4EE; }
+  [data-mode="dark"][data-theme="amber"] th { background: rgba(252, 248, 216, 0.10); color: #FCF8D8; }
+
+  [data-mode="dark"][data-theme="mocha"] {
+    --bg: #1A1614;
+    --bg-g1: rgba(187, 108, 67, 0.20);
+    --bg-g2: rgba(204, 180, 153, 0.12);
+    --bg-g3: rgba(74, 65, 60, 0.22);
+    --aside: #2A2421;
+    --panel: rgba(40, 34, 31, 0.92);
+    --panel2: rgba(58, 49, 44, 0.85);
+    --border: rgba(204, 180, 153, 0.24);
+    --text: #F5F1ED;
+    --muted: #CCB499;
+    --red: #FB7185;
+    --amber: #F5B076;
+    --green: #86EFAC;
+    --cyan: #E2B89B;
+  }
+  [data-mode="dark"][data-theme="mocha"] .drawer { background: #241F1C; color: #F5F1ED; }
+  [data-mode="dark"][data-theme="mocha"] th { background: rgba(204, 180, 153, 0.12); color: #CCB499; }
+
+  [data-mode="light"][data-theme="violet"] {
+    --bg: #F2EEFA;
+    --bg-g1: rgba(196, 174, 244, 0.38);
+    --bg-g2: rgba(220, 206, 64, 0.16);
+    --bg-g3: rgba(204, 164, 180, 0.22);
+    --aside: #341C67;
+    --panel: #FFFFFF;
+    --panel2: #F4EFFC;
+    --border: #D4C5EE;
+    --text: #27154C;
+    --muted: #654F86;
+    --accent: #5B35A6;
+    --accent2: #8B6BC9;
+    --red: #C81E4B;
+    --amber: #A68B00;
+    --green: #0F766E;
+    --cyan: #5B35A6;
+  }
+  [data-mode="light"][data-theme="violet"] aside { color: #F6F2FF; }
+  [data-mode="light"][data-theme="violet"] aside input[type="text"] { background: rgba(255,255,255,0.12); color: #fff; border-color: rgba(196,174,244,0.38); }
+  [data-mode="light"][data-theme="violet"] aside button:not(.theme-dot) { background: rgba(255,255,255,0.12); color: #F6F2FF; border-color: rgba(196,174,244,0.32); }
+  [data-mode="light"][data-theme="violet"] .hist-item { background: rgba(255,255,255,0.08); color: #F6F2FF; border-color: rgba(196,174,244,0.22); }
+  [data-mode="light"][data-theme="violet"] .hist-head, [data-mode="light"][data-theme="violet"] .hist-meta { color: #C4AEF4; }
+  [data-mode="light"][data-theme="violet"] .drawer { background: #FFFFFF; color: #27154C; }
+  [data-mode="light"][data-theme="violet"] th { background: rgba(196, 174, 244, 0.25); color: #341C67; }
+
+  .mode-btn {
+    padding: 3px 8px !important; font-size: 12px !important; border-radius: 999px !important;
+    line-height: 1.2; margin-left: 3px;
+  }
 
   * { box-sizing: border-box; }
   body {
@@ -688,6 +777,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="theme-dot td-amber" onclick="setTheme('amber')" title="แบบ 2: Warm Amber Slate (#DD700B / #7C7D75)"></button>
         <button class="theme-dot td-mocha" onclick="setTheme('mocha')" title="แบบ 3: Terracotta Mocha (#BB6C43 / #4A413C)"></button>
         <button class="theme-dot td-violet" onclick="setTheme('violet')" title="แบบ 4: Royal Violet Gold (#341C67 / #DCCE40)"></button>
+        <button id="modeToggleBtn" class="mode-btn" onclick="toggleMode()" title="สลับพื้นหลัง สว่าง / มืด">🌙</button>
       </div>
     </div>
 
@@ -854,15 +944,36 @@ function showToast(msg) {
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), 2800);
 }
+function applyModeUI(mode) {
+  document.documentElement.setAttribute('data-mode', mode);
+  const btn = document.getElementById('modeToggleBtn');
+  if (btn) btn.textContent = mode === 'dark' ? '☀️' : '🌙';
+}
+function toggleMode() {
+  const cur = document.documentElement.getAttribute('data-mode') || 'light';
+  const next = cur === 'dark' ? 'light' : 'dark';
+  applyModeUI(next);
+  localStorage.setItem('soc_mode_v4', next);
+  showToast(next === 'dark' ? '🌙 เปลี่ยนเป็นพื้นหลังโหมดมืดแล้ว' : '☀️ เปลี่ยนเป็นพื้นหลังโหมดสว่างแล้ว');
+}
 function setTheme(name) {
   document.documentElement.setAttribute('data-theme', name);
   localStorage.setItem('soc_theme_v4', name);
+  if (name === 'violet' && !localStorage.getItem('soc_mode_v4')) {
+    applyModeUI('dark');
+  }
   showToast(`เปลี่ยนธีมเป็น ${name.toUpperCase()} แล้ว`);
 }
 (function initTheme() {
-  const saved = localStorage.getItem('soc_theme_v4');
-  if (['sage', 'amber', 'mocha', 'violet'].includes(saved)) {
-    document.documentElement.setAttribute('data-theme', saved);
+  const savedTheme = localStorage.getItem('soc_theme_v4');
+  if (['sage', 'amber', 'mocha', 'violet'].includes(savedTheme)) {
+    document.documentElement.setAttribute('data-theme', savedTheme);
+  }
+  const savedMode = localStorage.getItem('soc_mode_v4');
+  if (savedMode === 'dark' || savedMode === 'light') {
+    applyModeUI(savedMode);
+  } else {
+    applyModeUI(savedTheme === 'violet' ? 'dark' : 'light');
   }
 })();
 
@@ -1481,8 +1592,8 @@ def main() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
     url = f"http://{HOST}:{PORT}/"
-    print(f"🚀 เปิดหน้าเว็บ SOC Command Center แล้วที่: {url}")
-    print("   (กด Ctrl + C ใน Terminal เพื่อปิดเซิร์ฟเวอร์)")
+    print(f"🚀 เปิดหน้าเว็บ SOC Command Center แล้วที่: {url} จัดไป")
+    print("   (กด Ctrl + C ใน Terminal เพื่อปิดเซิร์ฟเวอร์ค้าบบบ)")
     threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
