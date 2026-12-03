@@ -57,6 +57,64 @@ RDAP_TIMEOUT = 6
 DNS_TIMEOUT = 5
 
 PRINT_LOCK = threading.Lock()
+WHITELIST_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whitelist.txt")
+
+
+def _normalize_whitelist_entry(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if not s or s.startswith("#"):
+        return ""
+    s = s.split("#", 1)[0].strip()
+    if not s:
+        return ""
+    if "://" in s:
+        s = (urlparse(s).hostname or "").lower()
+    else:
+        s = s.split("/", 1)[0].split(":", 1)[0].strip()
+    s = s.replace("[.]", ".").rstrip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    return s
+
+
+def _load_whitelist(path: Optional[str] = None) -> Set[str]:
+    candidates_paths = []
+    if path:
+        candidates_paths.append(path)
+    candidates_paths.extend([
+        WHITELIST_FILE,
+        os.path.join(os.getcwd(), "whitelist.txt"),
+    ])
+    entries: Set[str] = set()
+    for p in candidates_paths:
+        if p and os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        norm = _normalize_whitelist_entry(line)
+                        if norm:
+                            entries.add(norm)
+                break
+            except Exception:
+                continue
+    return entries
+
+
+def _is_whitelisted(domain: str, whitelist: Set[str]) -> bool:
+    if not whitelist:
+        return False
+    d = _normalize_whitelist_entry(domain)
+    if not d:
+        return False
+    if d in whitelist:
+        return True
+    reg = _registrable(d)
+    if reg and reg in whitelist:
+        return True
+    for w in whitelist:
+        if d.endswith("." + w):
+            return True
+    return False
 
 FREE_HOSTING_SUFFIXES = (
     ".vercel.app",
@@ -1614,6 +1672,12 @@ def _scan_single_target(user_input: str) -> Optional[Dict[str, Any]]:
         except Exception:
             pass
 
+    # Load whitelist.txt (skip known-safe / partner domains)
+    whitelist_domains = _load_whitelist()
+    whitelisted_skipped: List[str] = []
+    if whitelist_domains:
+        print(f"🛡️ โหลด Whitelist แล้ว {len(whitelist_domains)} โดเมน (whitelist.txt)")
+
     # Final dedupe & relevance sort
     filtered_candidates: List[Dict[str, Any]] = []
     seen_candidate_keys: Set[str] = set()
@@ -1624,6 +1688,10 @@ def _scan_single_target(user_input: str) -> Optional[Dict[str, Any]]:
             continue
         reg = _registrable(d)
         if not reg or reg == official_registrable:
+            continue
+        if _is_whitelisted(d, whitelist_domains):
+            if d not in whitelisted_skipped:
+                whitelisted_skipped.append(d)
             continue
         dedupe_key = d if _is_free_hosting(d) else reg
         if dedupe_key in seen_candidate_keys:
@@ -1646,6 +1714,10 @@ def _scan_single_target(user_input: str) -> Optional[Dict[str, Any]]:
         reverse=True,
     )
 
+    if whitelisted_skipped:
+        preview = ", ".join(whitelisted_skipped[:5])
+        more = f" (+อีก {len(whitelisted_skipped) - 5})" if len(whitelisted_skipped) > 5 else ""
+        print(f"⏭️ ข้ามโดเมนใน Whitelist {len(whitelisted_skipped)} โดเมน: {preview}{more}")
     print(f"📋 พบโดเมนที่น่าสงสัยทั้งหมด {len(candidates)} โดเมน")
     print(f"\n🔍 กำลังตรวจสอบโดเมน {len(candidates)} โดเมน...")
 
@@ -1779,6 +1851,7 @@ def _scan_single_target(user_input: str) -> Optional[Dict[str, Any]]:
         "meta": {
             "discovery": discovery_info,
             "skipped_registered_domains": skipped_registered,
+            "whitelisted_skipped": whitelisted_skipped,
             "summary": summary,
             "ioc_exports": ioc_files,
             "screenshots": screenshot_paths,

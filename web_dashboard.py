@@ -12,22 +12,38 @@ web_dashboard.py (v3 SOC Command Center) - หน้าเว็บ SOC Dashboar
 """
 
 import base64
+from datetime import datetime, timezone
 import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 import webbrowser
 
 HOST = "127.0.0.1"
 PORT = 8080
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
+WHITELIST_PATH = os.path.join(BASE_DIR, "whitelist.txt")
+_WHITELIST_LOCK = threading.Lock()
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_SOFT_404_HINTS = (
+    "404 not found", "error 404", "404 error", "page not found",
+    "site not found", "domain not found", "deployment not found",
+    "this page could not be found", "the requested url was not found",
+    "ไม่พบหน้าที่ต้องการ", "ไม่พบหน้านี้", "ขออภัย ไม่พบหน้า",
+)
 
 _JOB_LOCK = threading.Lock()
 _JOB_STATE: Dict[str, Any] = {
@@ -209,6 +225,208 @@ def _run_background_cmd(cmd: List[str], task_type: str, target: str) -> bool:
 
     threading.Thread(target=_worker, daemon=True).start()
     return True
+
+
+def _normalize_domain_input(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    s = s.replace("[.]", ".")
+    if "://" in s:
+        s = (urlparse(s).hostname or "").lower()
+    else:
+        s = s.split("/", 1)[0].split(":", 1)[0].strip()
+    s = s.rstrip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    return s
+
+
+def _read_whitelist() -> List[str]:
+    with _WHITELIST_LOCK:
+        if not os.path.isfile(WHITELIST_PATH):
+            return []
+        seen: List[str] = []
+        try:
+            with open(WHITELIST_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    d = _normalize_domain_input(line.split("#", 1)[0])
+                    if d and d not in seen:
+                        seen.append(d)
+        except Exception:
+            return []
+        return sorted(seen)
+
+
+def _write_whitelist(domains: List[str]) -> None:
+    clean = sorted({d for d in (_normalize_domain_input(x) for x in domains) if d})
+    header = (
+        "# Phishing Detection System - Whitelist Domains\n"
+        "# โดเมนในไฟล์นี้จะถูกข้ามอัตโนมัติเวลาสแกนใน main.py (1 โดเมนต่อ 1 บรรทัด)\n"
+    )
+    with open(WHITELIST_PATH, "w", encoding="utf-8") as f:
+        f.write(header)
+        for d in clean:
+            f.write(d + "\n")
+
+
+def _update_whitelist(domain: str, action: str) -> Tuple[bool, str, List[str]]:
+    d = _normalize_domain_input(domain)
+    if not d or not _DOMAIN_RE.match(d) or len(d) > 253:
+        return False, "รูปแบบชื่อโดเมนไม่ถูกต้อง", _read_whitelist()
+    with _WHITELIST_LOCK:
+        current: List[str] = []
+        if os.path.isfile(WHITELIST_PATH):
+            try:
+                with open(WHITELIST_PATH, "r", encoding="utf-8") as f:
+                    for line in f:
+                        item = _normalize_domain_input(line.split("#", 1)[0])
+                        if item and item not in current:
+                            current.append(item)
+            except Exception:
+                pass
+        if action == "remove":
+            if d in current:
+                current.remove(d)
+                _write_whitelist(current)
+                return True, f"นำ {d} ออกจาก whitelist.txt แล้ว", sorted(current)
+            return True, f"{d} ไม่ได้อยู่ใน whitelist.txt", sorted(current)
+        if d not in current:
+            current.append(d)
+            _write_whitelist(current)
+            return True, f"เพิ่ม {d} เข้า whitelist.txt เรียบร้อยแล้ว", sorted(current)
+        return True, f"{d} อยู่ใน whitelist.txt อยู่แล้ว", sorted(current)
+
+
+class _RedirectRecorder(urllib.request.HTTPRedirectHandler):
+    def __init__(self, chain: List[Dict[str, Any]]) -> None:
+        super().__init__()
+        self._chain = chain
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if len(self._chain) >= 6:
+            return None
+        self._chain.append({
+            "status": int(code),
+            "from": req.full_url,
+            "to": newurl,
+        })
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _probe_single_domain(domain_raw: str, timeout: float = 10.0) -> Dict[str, Any]:
+    d = _normalize_domain_input(domain_raw)
+    if not d or not _DOMAIN_RE.match(d) or len(d) > 253:
+        return {"ok": False, "error": "รูปแบบชื่อโดเมนไม่ถูกต้อง"}
+
+    resolved_ip = None
+    try:
+        resolved_ip = socket.gethostbyname(d)
+    except Exception:
+        resolved_ip = None
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+    last_err = ""
+    ssl_fallback = False
+
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{d}/"
+        chain: List[Dict[str, Any]] = []
+        opener = urllib.request.build_opener(
+            _RedirectRecorder(chain),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
+            },
+            method="GET",
+        )
+        t0 = time.perf_counter()
+        status_code: Optional[int] = None
+        reason = ""
+        final_url = url
+        headers_dict: Dict[str, str] = {}
+        body_sample = ""
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status_code = int(resp.getcode() or 200)
+                reason = str(getattr(resp, "reason", "") or "")
+                final_url = resp.geturl() or url
+                headers_dict = {k: v for k, v in resp.headers.items()}
+                raw_bytes = resp.read(65536)
+                body_sample = raw_bytes.decode("utf-8", errors="ignore")
+        except urllib.error.HTTPError as he:
+            status_code = int(he.code)
+            reason = str(he.reason or "")
+            final_url = he.geturl() or url
+            if he.headers:
+                headers_dict = {k: v for k, v in he.headers.items()}
+            try:
+                body_sample = he.read(32768).decode("utf-8", errors="ignore")
+            except Exception:
+                body_sample = ""
+        except Exception as e:
+            last_err = str(e)
+            if scheme == "https":
+                ssl_fallback = True
+                continue
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": True,
+                "domain": d,
+                "resolved_ip": resolved_ip,
+                "status_code": None,
+                "http_class": "ERR",
+                "reason": last_err[:160],
+                "final_url": url,
+                "redirect_chain": chain,
+                "elapsed_ms": elapsed_ms,
+                "title": "",
+                "is_soft_404": False,
+                "headers": {},
+                "ssl_fallback": ssl_fallback,
+                "curl_cmd": f'curl -iL --max-time 10 "https://{d}/"',
+                "probed_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        m_title = _TITLE_RE.search(body_sample)
+        title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:140] if m_title else ""
+        low_body = (title + " " + body_sample[:8000]).lower()
+        is_soft_404 = bool(
+            status_code == 200 and any(h in low_body for h in _SOFT_404_HINTS)
+        )
+        http_class = f"{status_code // 100}xx" if status_code and 100 <= status_code <= 599 else "ERR"
+        return {
+            "ok": True,
+            "domain": d,
+            "resolved_ip": resolved_ip,
+            "status_code": status_code,
+            "http_class": http_class,
+            "reason": reason,
+            "final_url": final_url,
+            "redirect_chain": chain,
+            "elapsed_ms": elapsed_ms,
+            "title": title,
+            "is_soft_404": is_soft_404,
+            "headers": headers_dict,
+            "ssl_fallback": ssl_fallback,
+            "curl_cmd": f'curl -iL --max-time 10 "{scheme}://{d}/"',
+            "probed_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    return {"ok": False, "error": last_err or "ไม่สามารถเชื่อมต่อโดเมนได้"}
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -759,6 +977,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .p-hit { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.55); color: var(--red); font-weight: 700; }
   .p-ok  { background: rgba(16,185,129,0.12); border-color: rgba(52,211,153,0.35); color: var(--green); }
   .drawer-shot { width: 100%; border-radius: 10px; border: 1px solid var(--border); cursor: pointer; }
+  .drawer-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+  .drawer-actions button { flex: 1 1 auto; font-size: 12px; padding: 7px 10px; font-weight: 700; }
+  .btn-probe { background: linear-gradient(135deg, var(--accent), var(--accent2)) !important; color: #fff !important; border: none !important; }
+  .btn-wl { background: rgba(16,185,129,0.14); border-color: rgba(52,211,153,0.45); color: var(--green); }
+  .btn-wl.active { background: rgba(16,185,129,0.28); border-color: var(--green); }
+  .btn-td { background: rgba(244,63,94,0.14); border-color: rgba(251,113,133,0.45); color: var(--red); }
+  .wl-pill {
+    display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+    font-size: 10px; font-weight: 700; background: rgba(16,185,129,0.18);
+    border: 1px solid rgba(52,211,153,0.5); color: var(--green); vertical-align: middle;
+  }
+  .probe-box { background: var(--panel); border: 1px solid var(--accent); border-radius: 12px; padding: 12px 14px; }
+  .probe-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 12px; }
+  .hdr-wrap { max-height: 200px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); margin-top: 8px; }
+  .hdr-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  .hdr-table td { padding: 4px 8px; border-bottom: 1px solid rgba(148,163,184,0.12); vertical-align: top; word-break: break-all; }
+  .hdr-table td:first-child { width: 34%; color: var(--accent); font-weight: 700; font-family: ui-monospace, Consolas, monospace; }
+  .curl-line {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 8px; padding: 6px 9px; border-radius: 8px; background: var(--panel2);
+    border: 1px solid var(--border); font-size: 11px; font-family: ui-monospace, Consolas, monospace;
+  }
+  .td-box { background: var(--panel); border: 1px solid rgba(251,113,133,0.55); border-radius: 12px; padding: 12px 14px; }
+  .td-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .td-tab { font-size: 11px; padding: 4px 10px; border-radius: 999px; }
+  .td-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .td-textarea {
+    width: 100%; min-height: 220px; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; line-height: 1.5; resize: vertical;
+  }
+  .wl-modal-card {
+    width: min(500px, 94vw); max-height: 82vh; background: var(--aside); color: var(--text);
+    border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+  }
+  .wl-list { overflow-y: auto; max-height: 45vh; display: flex; flex-direction: column; gap: 6px; }
+  .wl-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; font-size: 12.5px;
+  }
 
   /* Toast */
   .toast {
@@ -782,7 +1041,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="layout">
   <aside>
     <div class="brand-row">
-      <div class="logo">🆔 SOC Command Center</div>
+      <div class="logo">🛡️ SOC Command Center</div>
       <div class="theme-pills" title="สลับธีมสีทั้ง 4 แบบ">
         <button class="theme-dot td-sage" onclick="setTheme('sage')" title="แบบ 1: Sage Forest (#7B9669 / #404E3B)"></button>
         <button class="theme-dot td-ocean" onclick="setTheme('ocean')" title="แบบ 2: Nordic Ocean Slate (#5289AD / #243C4C)"></button>
@@ -822,11 +1081,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="pageSub" class="sub">คลิกที่แถวโดเมนใดก็ได้เพื่อเปิด Forensic Inspector ดูคะแนนและหลักฐานเชิงลึก</div>
       </div>
       <div class="actions">
-        <button id="liveBtn" class="success" onclick="runCheckLive()" disabled>✔️ เช็ก 200 / ตัด 404</button>
-        <button id="copyBtn" onclick="copyBlocklist()" disabled>📒 Blocklist</button>
-        <button id="dlCsvBtn" onclick="downloadFile('csv')" disabled>👇 CSV</button>
-        <button id="dlTxtBtn" onclick="downloadFile('txt')" disabled>👇TXT</button>
-        <button id="dlJsonBtn" onclick="downloadFile('json')" disabled>👇 JSON</button>
+        <button id="liveBtn" class="success" onclick="runCheckLive()" disabled>✅ เช็ก 200 / ตัด 404</button>
+        <button id="copyBtn" onclick="copyBlocklist()" disabled>📋 Blocklist</button>
+        <button id="dlCsvBtn" onclick="downloadFile('csv')" disabled>⬇️ CSV</button>
+        <button id="dlTxtBtn" onclick="downloadFile('txt')" disabled>⬇️ TXT</button>
+        <button id="dlJsonBtn" onclick="downloadFile('json')" disabled>⬇️ JSON</button>
+        <button onclick="openWhitelistModal()">🛡️ Whitelist (<span id="wlCount">0</span>)</button>
         <button onclick="window.print()">🖨️ PDF</button>
         <button id="delCurBtn" class="danger-soft" onclick="deleteReport(currentFile)" disabled>🗑️ ลบ</button>
       </div>
@@ -844,7 +1104,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="kpi k1"><div class="kpi-l">ประเมินแล้ว</div><div id="kTotal" class="kpi-v">-</div></div>
       <div class="kpi k2"><div class="kpi-l">🚨 Phishing</div><div id="kPhish" class="kpi-v c-red">-</div></div>
       <div class="kpi k3"><div class="kpi-l">⚠️ Suspicious</div><div id="kSusp" class="kpi-v c-amber">-</div></div>
-      <div class="kpi k4"><div class="kpi-l">✔️ Benign</div><div id="kBenign" class="kpi-v c-green">-</div></div>
+      <div class="kpi k4"><div class="kpi-l">✅ Benign</div><div id="kBenign" class="kpi-v c-green">-</div></div>
       <div class="kpi k5"><div class="kpi-l">🎯 IOCs</div><div id="kIoc" class="kpi-v c-cyan">-</div></div>
     </div>
 
@@ -879,13 +1139,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="panel">
       <div class="panel-head">
-        <h2 id="candTitle">📒โดเมนทั้งหมดที่ประเมิน (คลิกแถวเพื่อดูรายละเอียด)</h2>
+        <h2 id="candTitle">📋 โดเมนทั้งหมดที่ประเมิน (คลิกแถวเพื่อดูรายละเอียด)</h2>
         <div class="actions">
           <input id="candSearch" class="search-mini" type="text" placeholder="ค้นหาโดเมน / IP..." oninput="renderCandidates()" />
           <button class="filter-btn active" onclick="setFilter('all', this)">ทั้งหมด</button>
           <button class="filter-btn" onclick="setFilter('phishing', this)">🚨 Phishing</button>
           <button class="filter-btn" onclick="setFilter('suspicious', this)">⚠️ Suspicious</button>
-          <button class="filter-btn" onclick="setFilter('benign', this)">✔️ Benign</button>
+          <button class="filter-btn" onclick="setFilter('benign', this)">✅ Benign</button>
         </div>
       </div>
       <div id="httpFilterBar" class="http-filter-bar">
@@ -931,6 +1191,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- Whitelist Manager Modal -->
+<div id="wlModal" class="modal" onclick="closeWhitelistModal(event)">
+  <div class="wl-modal-card" onclick="event.stopPropagation()">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <div>
+        <div style="font-size:15px;font-weight:800;">🛡️ จัดการ Whitelist (whitelist.txt)</div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">โดเมนในรายการนี้จะถูกข้ามอัตโนมัติเวลาสแกนใน main.py</div>
+      </div>
+      <button onclick="document.getElementById('wlModal').style.display='none'">✕ ปิด</button>
+    </div>
+    <div style="display:flex;gap:7px;">
+      <input id="wlInput" type="text" placeholder="เพิ่มโดเมนปลอดภัย เช่น partner-bank.co.th" style="flex:1;" onkeydown="if(event.key==='Enter') addWhitelistFromModal()" />
+      <button class="primary" onclick="addWhitelistFromModal()" style="white-space:nowrap;">+ เพิ่ม</button>
+    </div>
+    <div id="wlList" class="wl-list"><div class="empty">ยังไม่มีโดเมนใน Whitelist</div></div>
+  </div>
+</div>
+
 <div id="imgModal" class="modal" onclick="this.style.display='none'">
   <img id="modalImg" src="" alt="Screenshot" />
 </div>
@@ -945,6 +1223,10 @@ let currentHttpFilter = "all";
 let sortKey = "score";
 let sortAsc = false;
 let pollTimer = null;
+let whitelistSet = new Set();
+let currentInspectorCandidate = null;
+let lastProbeResult = null;
+let takedownLang = "en";
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
@@ -992,7 +1274,7 @@ function vBadge(v) {
   const l = String(v || "").toLowerCase();
   if (l === "phishing") return '<span class="badge b-phish">🚨 Phishing</span>';
   if (l === "suspicious") return '<span class="badge b-susp">⚠️ Suspicious</span>';
-  return '<span class="badge b-benign">✔️ Benign</span>';
+  return '<span class="badge b-benign">✅ Benign</span>';
 }
 function httpClassOf(st) {
   if (st === null || st === undefined || st === "") return "ERR";
@@ -1104,7 +1386,7 @@ function renderHistory() {
         <button class="del-icon" title="ลบไฟล์นี้" onclick="event.stopPropagation(); deleteReport('${esc(item.filename)}')">🗑️</button>
       </div>
       <div class="hist-meta">
-        <span>🚨${item.phishing} ⚠️${item.suspicious} ✔️${item.benign}</span>
+        <span>🚨${item.phishing} ⚠️${item.suspicious} ✅${item.benign}</span>
         <span>${esc(item.mtime.slice(5, 16))}</span>
       </div>
     </div>
@@ -1122,7 +1404,8 @@ async function deleteReport(filename) {
   if (!res.ok) return showToast(data.error || 'ลบไฟล์ไม่สำเร็จ');
   showToast(`🗑️ ลบเรียบร้อย (${(data.deleted || []).length} ไฟล์)`);
   if (currentFile === filename) { currentFile = ""; currentData = null; }
-  await loadHistory(true);
+  await loadWhitelist();
+loadHistory(true);
 }
 
 async function loadReport(filename) {
@@ -1228,7 +1511,7 @@ function renderCandidates() {
     return sortAsc ? va - vb : vb - va;
   });
 
-  document.getElementById('candTitle').textContent = `📒โดเมนที่ประเมิน (${indexed.length} รายการ — คลิกแถวเพื่อเจาะลึก)`;
+  document.getElementById('candTitle').textContent = `📋 โดเมนที่ประเมิน (${indexed.length} รายการ — คลิกแถวเพื่อเจาะลึก)`;
   document.getElementById('candBody').innerHTML = indexed.length ? indexed.map(({c, idx}) => {
     const dom = String(c.domain || '').replace(/\./g, '[.]');
     const ev = c.evidence || {};
@@ -1241,7 +1524,7 @@ function renderCandidates() {
       : '-';
     return `
       <tr class="clickable" onclick="openInspector(${idx})">
-        <td class="mono">${esc(dom)}</td>
+        <td class="mono">${esc(dom)}${isDomainWhitelisted(c.domain) ? '<span class="wl-pill">🛡️ WL</span>' : ''}</td>
         <td>${vBadge(c.label)}</td>
         <td>${scoreBar(c.score)}</td>
         <td>${hBadge(st)}</td>
@@ -1255,10 +1538,273 @@ function renderCandidates() {
   }).join('') : '<tr><td colspan="9" class="empty">ไม่มีรายการในหมวดนี้</td></tr>';
 }
 
+function isDomainWhitelisted(domain) {
+  const d = String(domain || '').trim().toLowerCase().replace(/^www\./, '');
+  if (!d) return false;
+  if (whitelistSet.has(d)) return true;
+  for (const w of whitelistSet) {
+    if (d.endsWith('.' + w)) return true;
+  }
+  return false;
+}
+
+async function loadWhitelist() {
+  try {
+    const res = await fetch('/api/whitelist');
+    const data = await res.json();
+    whitelistSet = new Set((data.domains || []).map(x => String(x).toLowerCase()));
+    const el = document.getElementById('wlCount');
+    if (el) el.textContent = whitelistSet.size;
+    if (currentData) renderCandidates();
+    if (document.getElementById('wlModal').style.display === 'flex') renderWhitelistModal();
+  } catch (e) {}
+}
+
+function openWhitelistModal() {
+  renderWhitelistModal();
+  document.getElementById('wlModal').style.display = 'flex';
+}
+function closeWhitelistModal(e) {
+  if (e.target.id === 'wlModal') document.getElementById('wlModal').style.display = 'none';
+}
+function renderWhitelistModal() {
+  const list = Array.from(whitelistSet).sort();
+  const box = document.getElementById('wlList');
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">ยังไม่มีโดเมนใน whitelist.txt</div>';
+    return;
+  }
+  box.innerHTML = list.map(d => `
+    <div class="wl-row">
+      <span class="mono">${esc(d)}</span>
+      <button class="danger-soft" style="padding:3px 9px;font-size:11px;" onclick="toggleWhitelist('${esc(d)}', 'remove')">ลบออก</button>
+    </div>
+  `).join('');
+}
+async function addWhitelistFromModal() {
+  const inp = document.getElementById('wlInput');
+  const domain = (inp.value || '').trim();
+  if (!domain) return showToast('⚠️ กรุณาพิมพ์ชื่อโดเมนก่อนครับ');
+  await toggleWhitelist(domain, 'add');
+  inp.value = '';
+}
+async function toggleWhitelist(domain, forceAction = null) {
+  const action = forceAction || (isDomainWhitelisted(domain) ? 'remove' : 'add');
+  try {
+    const res = await fetch('/api/whitelist', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({domain, action})
+    });
+    const data = await res.json();
+    if (!res.ok) return showToast('❌ ' + (data.error || 'อัปเดต Whitelist ไม่สำเร็จ'));
+    whitelistSet = new Set((data.domains || []).map(x => String(x).toLowerCase()));
+    const el = document.getElementById('wlCount');
+    if (el) el.textContent = whitelistSet.size;
+    showToast((action === 'add' ? '🛡️ ' : '🗑️ ') + (data.message || 'อัปเดต whitelist.txt แล้ว'));
+    if (currentData) renderCandidates();
+    if (document.getElementById('wlModal').style.display === 'flex') renderWhitelistModal();
+    const wlBtn = document.getElementById('drawerWlBtn');
+    if (wlBtn && currentInspectorCandidate && String(currentInspectorCandidate.domain || '').toLowerCase() === String(domain || '').toLowerCase()) {
+      const inWl = isDomainWhitelisted(domain);
+      wlBtn.classList.toggle('active', inWl);
+      wlBtn.textContent = inWl ? '✅ อยู่ใน Whitelist (คลิกเพื่อเอาออก)' : '🛡️ เพิ่มเข้า Whitelist';
+    }
+  } catch (e) {
+    showToast('❌ เชื่อมต่อ API ไม่สำเร็จ');
+  }
+}
+
+function copyText(text, msg) {
+  navigator.clipboard.writeText(text).then(() => showToast(msg || '📋 คัดลอกแล้ว!'));
+}
+
+async function runLiveProbe(domain) {
+  const area = document.getElementById('liveProbeArea');
+  const btn = document.getElementById('drawerProbeBtn');
+  if (!area) return;
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ กำลังยิง GET / curl...'; }
+  area.style.display = 'block';
+  area.innerHTML = '<div class="probe-box" style="font-size:12px;color:var(--muted);">⏳ กำลังเชื่อมต่อแบบสดไปยัง ' + esc(domain) + ' ...</div>';
+  try {
+    const res = await fetch('/api/probe', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({domain})
+    });
+    const p = await res.json();
+    if (!res.ok || !p.ok) {
+      area.innerHTML = '<div class="probe-box" style="color:var(--red);font-size:12px;">❌ Probe ไม่สำเร็จ: ' + esc(p.error || 'Unknown error') + '</div>';
+      return;
+    }
+    lastProbeResult = p;
+    const hdrEntries = Object.entries(p.headers || {});
+    const hdrRows = hdrEntries.length
+      ? hdrEntries.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join('')
+      : '<tr><td colspan="2" style="color:var(--muted);text-align:center;">ไม่มี Response Headers (เชื่อมต่อไม่สำเร็จ)</td></tr>';
+    const chainHtml = (p.redirect_chain || []).length
+      ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);">↪️ <b>Redirect Chain:</b> ${(p.redirect_chain || []).map(h => `[${h.status}] ${esc(h.to)}`).join(' → ')}</div>`
+      : '';
+    const softWarn = p.is_soft_404
+      ? '<span class="badge b-4xx">⚠️ Soft-404 Detected</span>'
+      : '';
+    const fbNote = p.ssl_fallback
+      ? '<span class="tag">HTTP Fallback (HTTPS failed)</span>'
+      : '';
+    area.innerHTML = `
+      <div class="probe-box">
+        <div class="d-title" style="margin-bottom:6px;">🌐 ผลตรวจสด (Live HTTP GET / curl Probe)</div>
+        <div class="probe-meta">
+          ${hBadge(p.status_code)}
+          <span class="tag">⏱️ ${esc(p.elapsed_ms)} ms</span>
+          <span class="tag mono">IP: ${esc(p.resolved_ip || '-')}</span>
+          ${softWarn}
+          ${fbNote}
+        </div>
+        <div style="font-size:11.5px;line-height:1.5;">
+          <div><b>Final URL:</b> <span class="mono">${esc(p.final_url || '-')}</span></div>
+          ${p.title ? `<div><b>Page Title:</b> ${esc(p.title)}</div>` : ''}
+          ${p.reason && !p.status_code ? `<div style="color:var(--red);"><b>Error:</b> ${esc(p.reason)}</div>` : ''}
+          ${chainHtml}
+        </div>
+        <div class="curl-line">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.curl_cmd || '')}</span>
+          <button style="padding:3px 8px;font-size:11px;white-space:nowrap;" onclick='copyText(${JSON.stringify(p.curl_cmd || "")}, "📋 คัดลอกคำสั่ง curl แล้ว!")'>📋 Copy curl</button>
+        </div>
+        <div style="font-size:11px;font-weight:700;color:var(--muted);margin-top:8px;">📄 HTTP Response Headers (${hdrEntries.length})</div>
+        <div class="hdr-wrap"><table class="hdr-table">${hdrRows}</table></div>
+      </div>
+    `;
+    showToast(p.status_code ? `🌐 Live Probe: HTTP ${p.status_code} (${p.elapsed_ms} ms)` : '⚠️ Live Probe: เชื่อมต่อไม่สำเร็จ');
+    if (document.getElementById('takedownArea').style.display === 'block') renderTakedownContent();
+  } catch (e) {
+    area.innerHTML = '<div class="probe-box" style="color:var(--red);font-size:12px;">❌ เรียก Live Probe ไม่สำเร็จ</div>';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🌐 Live GET / curl Probe'; }
+  }
+}
+
+function buildTakedownText(c, lang) {
+  const ev = c.evidence || {};
+  const sig = c.signals || {};
+  const tls = ev.tls || {};
+  const providers = (ev.providers || []).filter(p => p.hit).map(p => p.name);
+  const brand = (currentData && currentData.brand) || '-';
+  const domain = String(c.domain || '');
+  const defanged = domain.replace(/\./g, '[.]');
+  const ip = (lastProbeResult && lastProbeResult.resolved_ip) || ev.resolved_ip || 'N/A';
+  const iocRec = ((currentData && currentData.iocs && currentData.iocs.records) || [])
+    .find(r => String(r.indicator || '').toLowerCase() === domain.toLowerCase()) || {};
+  const country = iocRec.country || 'N/A';
+  const isp = iocRec.isp || 'N/A';
+  const httpSt = (lastProbeResult && lastProbeResult.status_code != null)
+    ? `${lastProbeResult.status_code} (Live Verified)`
+    : ((ev.liveness && ev.liveness.http_status != null) ? String(ev.liveness.http_status) : 'N/A');
+  const finalUrl = (lastProbeResult && lastProbeResult.final_url) || `https://${domain}/`;
+  const defangedUrl = finalUrl.replace(/^http/i, 'hxxp').replace(/\./g, '[.]');
+  const sha256 = tls.sha256_fingerprint || 'N/A';
+  const age = sig.domain_age_days != null ? `${sig.domain_age_days} days` : 'Unknown';
+  const heurs = (sig.heuristics || []).join(', ') || 'Brand impersonation / lookalike indicators';
+  const nowStr = new Date().toISOString();
+
+  if (lang === 'th') {
+    const subject = `[แจ้งระงับเว็บฟิชชิ่ง / Takedown Request] โดเมนแอบอ้าง ${brand}: ${defanged}`;
+    const body = [
+      'เรียน ทีม Abuse / ผู้ดูแลระบบ / ThaiCERT,',
+      '',
+      `ทีมเฝ้าระวังความปลอดภัย (SOC) ตรวจพบเว็บไซต์ต้องสงสัยแอบอ้างแบรนด์ ${brand} โดยมีรายละเอียดและหลักฐาน (IOC) ดังนี้:`,
+      '',
+      `- โดเมนปลอม (Defanged): ${defanged}`,
+      `- URL ที่ตรวจพบ (Defanged): ${defangedUrl}`,
+      `- แบรนด์ที่ถูกแอบอ้าง: ${brand}`,
+      `- ระดับความเสี่ยง: ${String(c.label || 'phishing').toUpperCase()} (Score: ${c.score}/100)`,
+      `- สถานะ HTTP ล่าสุด: ${httpSt}`,
+      `- IP Address: ${ip} | ISP/Hosting: ${isp} (${country})`,
+      `- อายุโดเมน: ${age}`,
+      `- SSL SHA-256 Fingerprint: ${sha256}`,
+      `- Threat Intel ที่ตรวจพบ: ${providers.length ? providers.join(', ') : 'Detected by Heuristic & Similarity Engine'}`,
+      `- สัญญาณต้องสงสัย (Heuristics): ${heurs}`,
+      `- วันเวลาที่ตรวจพบ (UTC): ${nowStr}`,
+      '',
+      'จึงขอความอนุเคราะห์ดำเนินการตรวจสอบและระงับการให้บริการ (Takedown / Suspend) โดเมนดังกล่าวโดยเร่งด่วน เพื่อป้องกันความเสียหายต่อผู้ใช้งาน',
+      '',
+      'ขอแสดงความนับถือ,',
+      'SOC Monitoring Team'
+    ].join('\n');
+    return { subject, body };
+  }
+
+  const subject = `[URGENT Phishing Takedown Request] Impersonating ${brand} - ${defanged}`;
+  const body = [
+    'Dear Abuse / Trust & Safety Team,',
+    '',
+    `We are reporting an active phishing/impersonation domain targeting ${brand}. Please investigate and suspend/takedown the domain and associated hosting immediately.`,
+    '',
+    '=== Incident & IOC Details ===',
+    `Malicious Domain (Defanged): ${defanged}`,
+    `Malicious URL (Defanged): ${defangedUrl}`,
+    `Impersonated Brand: ${brand}`,
+    `Verdict / Risk Score: ${String(c.label || 'phishing').toUpperCase()} (${c.score}/100)`,
+    `HTTP Status: ${httpSt}`,
+    `Resolved IP: ${ip}`,
+    `ISP / Hosting / Country: ${isp} (${country})`,
+    `Domain Age: ${age}`,
+    `SSL SHA-256 Fingerprint: ${sha256}`,
+    `Threat Intel Detections: ${providers.length ? providers.join(', ') : 'Flagged by Lookalike & Heuristic Analysis'}`,
+    `Key Indicators: ${heurs}`,
+    `Detected At (UTC): ${nowStr}`,
+    '',
+    'Screenshots and full forensic logs are available upon request.',
+    'Thank you for your prompt assistance.',
+    '',
+    'Best regards,',
+    'SOC Blue Team'
+  ].join('\n');
+  return { subject, body };
+}
+
+function toggleTakedownPanel() {
+  const area = document.getElementById('takedownArea');
+  if (!area) return;
+  if (area.style.display === 'block') {
+    area.style.display = 'none';
+    return;
+  }
+  area.style.display = 'block';
+  renderTakedownContent();
+}
+
+function setTakedownLang(lang) {
+  takedownLang = lang;
+  renderTakedownContent();
+}
+
+function renderTakedownContent() {
+  const area = document.getElementById('takedownArea');
+  if (!area || !currentInspectorCandidate) return;
+  const { subject, body } = buildTakedownText(currentInspectorCandidate, takedownLang);
+  const fullText = `Subject: ${subject}\n\n${body}`;
+  const mailtoHref = `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  area.innerHTML = `
+    <div class="td-box">
+      <div class="d-title" style="color:var(--red);margin-bottom:6px;">📧 สร้างรายงาน Takedown / แจ้ง Abuse</div>
+      <div class="td-tabs">
+        <button class="td-tab ${takedownLang==='en'?'active':''}" onclick="setTakedownLang('en')">🇬🇧 English (Registrar / Hosting)</button>
+        <button class="td-tab ${takedownLang==='th'?'active':''}" onclick="setTakedownLang('th')">🇹🇭 ภาษาไทย (ThaiCERT / ทีม SOC)</button>
+      </div>
+      <textarea id="tdTextArea" class="td-textarea">${esc(fullText)}</textarea>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button class="primary" style="flex:1;font-size:12px;" onclick="copyText(document.getElementById('tdTextArea').value, '📋 คัดลอกอีเมล Takedown แล้ว!')">📋 คัดลอกอีเมลทั้งหมด</button>
+        <a href="${mailtoHref}" style="text-decoration:none;flex:1;"><button style="width:100%;font-size:12px;">✉️ เปิดในแอปอีเมล</button></a>
+      </div>
+    </div>
+  `;
+}
+
 function openInspector(idx) {
   if (!currentData) return;
   const c = (currentData.candidates || [])[idx];
   if (!c) return;
+  currentInspectorCandidate = c;
+  lastProbeResult = null;
   const ev = c.evidence || {};
   const sig = c.signals || {};
   const tls = ev.tls || {};
@@ -1286,7 +1832,16 @@ function openInspector(idx) {
     ? `<div class="d-section"><div class="d-title">📸 ภาพหลักฐาน Screenshot</div><img class="drawer-shot" src="${c._shot_data_uri}" onclick="openModal('${c._shot_data_uri}')" /></div>`
     : '';
 
+  const inWl = isDomainWhitelisted(c.domain);
+  const domEsc = JSON.stringify(String(c.domain || ''));
   document.getElementById('drawerContent').innerHTML = `
+    <div class="drawer-actions">
+      <button id="drawerProbeBtn" class="btn-probe" onclick='runLiveProbe(${domEsc})'>🌐 Live GET / curl Probe</button>
+      <button id="drawerWlBtn" class="btn-wl ${inWl ? 'active' : ''}" onclick='toggleWhitelist(${domEsc})'>${inWl ? '✅ อยู่ใน Whitelist (คลิกเพื่อเอาออก)' : '🛡️ เพิ่มเข้า Whitelist'}</button>
+      <button class="btn-td" onclick="toggleTakedownPanel()">📧 สร้างอีเมล Takedown</button>
+    </div>
+    <div id="liveProbeArea" style="display:none;"></div>
+    <div id="takedownArea" style="display:none;"></div>
     ${shotHtml}
     <div class="d-section">
       <div class="d-title">🔎 ข้อมูลพื้นฐาน &amp; SSL/ML</div>
@@ -1303,11 +1858,11 @@ function openInspector(idx) {
       <div class="kv-grid">${bdRows}</div>
     </div>
     <div class="d-section">
-      <div class="d-title">🆔ผลตรวจจาก Threat Intel Providers (${providers.length})</div>
+      <div class="d-title">🛡️ ผลตรวจจาก Threat Intel Providers (${providers.length})</div>
       <div class="prov-grid">${provHtml}</div>
     </div>
     <div class="d-section">
-      <div class="d-title">💢 สัญญาณ Heuristics ที่ตรวจเจอ</div>
+      <div class="d-title">⚡ สัญญาณ Heuristics ที่ตรวจเจอ</div>
       <div class="prov-grid">${heurHtml}</div>
     </div>
   `;
@@ -1323,14 +1878,14 @@ function openModal(src) {
 function downloadFile(kind) {
   if (!currentFile) return;
   window.location.href = `/api/download?file=${encodeURIComponent(currentFile)}&kind=${encodeURIComponent(kind)}`;
-  showToast(`👇 กำลังดาวน์โหลดไฟล์ ${kind.toUpperCase()}...`);
+  showToast(`⬇️ กำลังดาวน์โหลดไฟล์ ${kind.toUpperCase()}...`);
 }
 
 function copyBlocklist() {
   if (!currentData || !currentData.iocs) return;
   const lines = [...(currentData.iocs.domains || []), ...(currentData.iocs.ips || [])];
   if (!lines.length) return showToast('ไม่มีรายการ Blocklist ในไฟล์นี้');
-  navigator.clipboard.writeText(lines.join('\n')).then(() => showToast(`📒 คัดลอก Blocklist ${lines.length} รายการแล้ว!`));
+  navigator.clipboard.writeText(lines.join('\n')).then(() => showToast(`📋 คัดลอก Blocklist ${lines.length} รายการแล้ว!`));
 }
 
 function quickScan(domain) {
@@ -1368,7 +1923,7 @@ async function runCheckLive() {
   });
   const data = await res.json();
   if (!res.ok) return showToast('❌ ' + (data.error || 'เริ่มเช็ก 200/404 ไม่สำเร็จ'));
-  showToast('✔️ กำลังเช็ก HTTP 200 / ตัด 404...');
+  showToast('✅ กำลังเช็ก HTTP 200 / ตัด 404...');
   startPolling();
 }
 
@@ -1386,7 +1941,7 @@ async function pollStatus() {
   document.getElementById('batchBtn').disabled = st.running;
   document.getElementById('logTitle').textContent = st.running
     ? `⚙️ กำลังรัน ${st.task_type}: ${st.target}`
-    : `✔️ เสร็จสิ้น ${st.task_type}: ${st.target} (Exit: ${st.exit_code})`;
+    : `✅ เสร็จสิ้น ${st.task_type}: ${st.target} (Exit: ${st.exit_code})`;
   document.getElementById('logStatus').textContent = st.running ? `เริ่มเวลา ${st.started_at}` : `จบเวลา ${st.finished_at}`;
   const pre = document.getElementById('logOut');
   pre.textContent = (st.logs || []).join('\n');
@@ -1394,7 +1949,7 @@ async function pollStatus() {
 
   if (!st.running) {
     clearInterval(pollTimer); pollTimer = null;
-    showToast(`✔️ งาน ${st.task_type} เสร็จเรียบร้อย!`);
+    showToast(`✅ งาน ${st.task_type} เสร็จเรียบร้อย!`);
     await loadHistory(false);
     if (historyList.length) loadReport(historyList[0].filename);
   }
@@ -1444,6 +1999,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/reports":
             self._send_json(_list_reports())
+            return
+
+        if parsed.path == "/api/whitelist":
+            self._send_json({"domains": _read_whitelist(), "path": os.path.basename(WHITELIST_PATH)})
             return
 
         if parsed.path == "/api/status":
@@ -1529,6 +2088,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except Exception:
             payload = {}
 
+        if parsed.path == "/api/probe":
+            domain = str(payload.get("domain") or "").strip()
+            res = _probe_single_domain(domain)
+            if not res.get("ok"):
+                self._send_json({"ok": False, "error": res.get("error", "Probe failed")}, status=400)
+                return
+            self._send_json(res)
+            return
+
+        if parsed.path == "/api/whitelist":
+            domain = str(payload.get("domain") or "").strip()
+            action = str(payload.get("action") or "add").strip().lower()
+            ok, msg, domains = _update_whitelist(domain, action)
+            if not ok:
+                self._send_json({"error": msg, "domains": domains}, status=400)
+                return
+            self._send_json({"ok": True, "message": msg, "domains": domains})
+            return
+
         if parsed.path == "/api/delete":
             fname = str(payload.get("file") or "").strip()
             deleted = _delete_report_and_companions(fname)
@@ -1553,7 +2131,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target=domain,
             )
             if not ok:
-                self._send_json({"error": "มีงานกำลังรันอยู่นะครับ ใจเย็นๆ รอให้เสร็จก่อนนะครับ"}, status=409)
+                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
                 return
             self._send_json({"started": True, "domain": domain})
             return
@@ -1570,7 +2148,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target="targets.txt",
             )
             if not ok:
-                self._send_json({"error": "มีงานกำลังรันอยู่นะครับ ใจเย็นๆ รอให้เสร็จก่อนนะครับ"}, status=409)
+                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
                 return
             self._send_json({"started": True})
             return
@@ -1591,7 +2169,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target=fname,
             )
             if not ok:
-                self._send_json({"error": "มีงานกำลังรันอยู่นะครับ ใจเย็นๆ รอให้เสร็จก่อนนะครับ"}, status=409)
+                self._send_json({"error": "มีงานกำลังรันอยู่ รอให้เสร็จก่อนนะครับ"}, status=409)
                 return
             self._send_json({"started": True, "file": fname})
             return
